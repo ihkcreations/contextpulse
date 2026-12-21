@@ -288,6 +288,27 @@ function recordSwitch(fromKey, toKey) {
 }
 
 const resolvers = {
+  async getProgress() {
+    const days = [];
+    const pattern = 'mmrrmmxmmmmmmt';
+    for (let i = 0; i < 14; i += 1) {
+      const c = pattern[i];
+      days.push({ day: `2026-12-${String(9 + i).padStart(2, '0')}`, label: 9 + i, status: { m: 'met', r: 'rest', x: 'missed', t: 'today' }[c], met: c === 'm', focusMs: c === 'm' ? 6000000 : 0, sample: false });
+    }
+    const names = [['first-spark', 'First Spark', 'Finish your first focus session', 1], ['warming-up', 'Warming Up', 'Reach a 3-day streak', 1], ['week-of-flow', 'Week of Flow', 'Reach a 7-day streak', 0], ['deep-diver', 'Deep Diver', 'Stay on one issue for 50+ minutes', 1], ['clean-slate', 'Clean Slate', '30+ focused minutes in a day with zero switches', 0], ['self-aware', 'Self-Aware', 'Tag the reason for 3 context switches', 0]];
+    const achievements = names.map(([id, title, description, e]) => ({ id, title, description, earned: Boolean(e), sample: false, earnedAt: e ? 1 : null }));
+    return { goalMinutes: 90, streak: { current: 5, best: 12 }, points: 240, level: { level: 2, title: 'Steady Hand', pointsIntoLevel: 90, pointsForLevel: 300, nextTitle: 'Deep Diver' }, weekMs: 24000000, days, achievements, unlockedCount: 3, hasSample: false, isEmpty: new URLSearchParams(window.location.search).get('empty') === '1' };
+  },
+  async getUiState() {
+    state.ui = state.ui || { onboarded: new URLSearchParams(window.location.search).get('tour') !== '1', goalMinutes: 90 };
+    return state.ui;
+  },
+  async setUiState(payload = {}) {
+    state.ui = state.ui || { onboarded: true, goalMinutes: 90 };
+    if (typeof payload.onboarded === 'boolean') state.ui.onboarded = payload.onboarded;
+    if (payload.goalMinutes) state.ui.goalMinutes = Number(payload.goalMinutes);
+    return { ok: true, ...state.ui };
+  },
   async getDashboard() {
     return {
       serverNow: Date.now(), timeZone: 'UTC', activeTimer: serialize(state.active), sessions: [...state.sessions].sort((a, b) => b.endedAt - a.endedAt).slice(0, 30),

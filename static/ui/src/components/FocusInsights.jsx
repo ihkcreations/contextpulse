@@ -114,11 +114,9 @@ function WorklogSyncCard({ stats }) {
   );
 }
 
-function CoachCard({ onOpenCoach, coachNote }) {
+function CoachCard({ onOpenCoach, coachNote, chips = COACH_PROMPT_CHIPS }) {
   return (
     <section className="coach-card" aria-labelledby="coach-title">
-      <div className="coach-card__orb coach-card__orb--one" aria-hidden="true" />
-      <div className="coach-card__orb coach-card__orb--two" aria-hidden="true" />
       <div className="coach-card__head">
         <span className="coach-card__icon">
           <Icon name="sparkle" size={16} />
@@ -132,14 +130,14 @@ function CoachCard({ onOpenCoach, coachNote }) {
       </div>
       <p className="coach-card__text">
         Ask in plain language. The coach reads your live timer, focus sessions, blockers and Jira issues — and can create
-        new tasks for you — through five Forge actions.
+        new tasks for you — through Forge actions.
       </p>
       <button type="button" className="cp-btn coach-card__btn" onClick={() => onOpenCoach()}>
         <Icon name="sparkle" size={14} />
         Ask ContextPulse Coach
       </button>
       <div className="coach-card__chips">
-        {COACH_PROMPT_CHIPS.map((prompt) => (
+        {chips.map((prompt) => (
           <button key={prompt} type="button" className="coach-chip" onClick={() => onOpenCoach(prompt)} title="Open Rovo chat with this prompt">
             <span>{prompt}</span>
             <Icon name="external" size={11} />
@@ -157,7 +155,7 @@ function CoachCard({ onOpenCoach, coachNote }) {
 }
 
 /** Right column: Focus Health, Worklog Sync and the Rovo Coach launcher. */
-export default function FocusInsights({ stats, recentSwitches = [], now = Date.now(), loading = false, coachNote = '', onOpenCoach }) {
+export default function FocusInsights({ stats, recentSwitches = [], now = Date.now(), loading = false, coachNote = '', onOpenCoach, chips }) {
   if (loading && !stats) {
     return (
       <div className="fi-stack">
@@ -177,7 +175,7 @@ export default function FocusInsights({ stats, recentSwitches = [], now = Date.n
     <div className="fi-stack">
       <HealthCard stats={stats} recentSwitches={recentSwitches} now={now} />
       <WorklogSyncCard stats={stats} />
-      <CoachCard onOpenCoach={onOpenCoach} coachNote={coachNote} />
+      <CoachCard onOpenCoach={onOpenCoach} coachNote={coachNote} chips={chips} />
     </div>
   );
 }

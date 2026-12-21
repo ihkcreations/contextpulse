@@ -13,6 +13,15 @@ import {
 
 const COLLAPSED_COUNT = 6;
 
+function AutoStoppedChip({ session }) {
+  if (!session.autoStopped) return null;
+  return (
+    <Lozenge tone="blue" icon="check" title="Jira reported this issue as resolved, so ContextPulse stopped the timer. The time is a draft until you log it.">
+      Stopped: issue resolved
+    </Lozenge>
+  );
+}
+
 function WorklogStatus({ session }) {
   const worklog = session.worklog || {};
   if (worklog.status === 'logged') {
@@ -49,6 +58,8 @@ function WorklogStatus({ session }) {
  * Issue keys and titles open the real Jira issue via onOpenIssue (router.open).
  */
 export default function RecentSessions({
+  onStartFocus,
+  startLabel,
   sessions = [],
   activeTimer = null,
   liveElapsedMs = 0,
@@ -88,9 +99,20 @@ export default function RecentSessions({
       </header>
 
       {!activeTimer && list.length === 0 ? (
-        <EmptyState icon="clock" title="No focus sessions yet">
-          Start the floating timer (bottom-right) or use the ContextPulse Focus panel on any Jira issue. While a timer runs
-          it is shown here as &ldquo;In progress&rdquo;; when you stop, your time is saved with a context-aware worklog draft.
+        <EmptyState
+          art="sessions"
+          title="No focus sessions yet"
+          action={
+            onStartFocus ? (
+              <button type="button" className="cp-btn cp-btn--primary" onClick={onStartFocus}>
+                <Icon name="play" size={12} />
+                {startLabel || 'Start a focus session'}
+              </button>
+            ) : null
+          }
+        >
+          Start a timer on any issue. While it runs it shows here as &ldquo;In progress&rdquo;; when you stop, the time is
+          saved with a worklog draft you can review.
         </EmptyState>
       ) : (
         <>
@@ -178,6 +200,7 @@ export default function RecentSessions({
                       >
                         {truncate(session.issueSummary || 'Focused work', 68)}
                       </button>
+                      <AutoStoppedChip session={session} />
                       <WorklogStatus session={session} />
                     </div>
                     <div className="rs-row__meta">

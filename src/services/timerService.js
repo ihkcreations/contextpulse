@@ -18,10 +18,20 @@
  *   switches                -> recent context switches (max 60, 24h window)
  *   last-focus              -> last issue the user started focusing on
  *   blocked-alerts          -> times a timer was started on a blocked issue
+ *   interruptions           -> recent interruptions (manual button + Jira events)
  *   prefs                   -> { timeZone }
+ *   daily:{YYYY-MM-DD}      -> long-lived daily aggregates (see insightsService.js)
  */
 
 import { kvs, WhereConditions } from '@forge/kvs';
+import { DEFAULT_TIME_ZONE, getDayKey, getDayStartMs, normalizeTimeZone } from './timeUtils.js';
+import {
+  normalizeReason,
+  recordInterruption as recordInterruptionAggregate,
+  recordSession as recordSessionAggregate,
+  recordSwitch as recordSwitchAggregate,
+  recordSwitchReason as recordSwitchReasonAggregate,
+} from './insightsService.js';
 import {
   JiraApiError,
   addWorklog,
@@ -39,6 +49,7 @@ const SUFFIX = {
   lastFocus: 'last-focus',
   prefs: 'prefs',
   alerts: 'blocked-alerts',
+  interruptions: 'interruptions',
   sessionPrefix: 'session:',
   sessionRefPrefix: 'session-ref:',
 };
@@ -46,12 +57,13 @@ const SUFFIX = {
 const MAX_SESSIONS = 60;
 const MAX_SWITCHES = 60;
 const MAX_ALERTS = 40;
+const MAX_INTERRUPTIONS = 40;
+const INTERRUPTION_DEDUPE_MS = 10 * 60 * 1000;
 const SWITCH_WINDOW_MS = 60 * 60 * 1000;
 const MIN_SESSION_MS = 1000;
 const MIN_WORKLOG_SECONDS = 60;
 const MAX_WORKLOG_SECONDS = 86400;
 const DEFAULT_FOCUS_MINUTES = 25;
-const DEFAULT_TIME_ZONE = 'UTC';
 
 /* -------------------------------------------------------------------------- */
 /* Key helpers                                                                */
@@ -171,85 +183,7 @@ export function countSwitchesLastHour(switches, now = Date.now()) {
   return switches.filter((entry) => entry && now - Number(entry.at || 0) <= SWITCH_WINDOW_MS && Number(entry.at || 0) <= now + 5000);
 }
 
-/* -------------------------------------------------------------------------- */
-/* Time zone helpers                                                          */
-/* -------------------------------------------------------------------------- */
-
-export function normalizeTimeZone(timeZone) {
-  if (typeof timeZone !== 'string' || !timeZone.trim()) {
-    return DEFAULT_TIME_ZONE;
-  }
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone }).format(new Date());
-    return timeZone;
-  } catch (error) {
-    return DEFAULT_TIME_ZONE;
-  }
-}
-
-function timeZoneOffsetMs(utcMs, timeZone) {
-  const date = new Date(Math.floor(utcMs / 1000) * 1000);
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
-  const map = {};
-  for (const part of parts) {
-    map[part.type] = part.value;
-  }
-  const asUtc = Date.UTC(
-    Number(map.year),
-    Number(map.month) - 1,
-    Number(map.day),
-    Number(map.hour) % 24,
-    Number(map.minute),
-    Number(map.second),
-  );
-  return asUtc - date.getTime();
-}
-
-/** Epoch milliseconds of local midnight for the given time zone. */
-export function getDayStartMs(nowMs, timeZone) {
-  const tz = normalizeTimeZone(timeZone);
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(
-      new Date(nowMs),
-    );
-    const map = {};
-    for (const part of parts) {
-      map[part.type] = part.value;
-    }
-    const guess = Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day), 0, 0, 0, 0);
-    const offset = timeZoneOffsetMs(guess, tz);
-    let start = guess - offset;
-    const refinedOffset = timeZoneOffsetMs(start, tz);
-    if (refinedOffset !== offset) {
-      start = guess - refinedOffset;
-    }
-    return start;
-  } catch (error) {
-    const date = new Date(nowMs);
-    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
-  }
-}
-
-/** Local calendar date (YYYY-MM-DD) in the given time zone. */
-export function getDayKey(epochMs, timeZone) {
-  const tz = normalizeTimeZone(timeZone);
-  try {
-    return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(
-      new Date(epochMs),
-    );
-  } catch (error) {
-    return new Date(epochMs).toISOString().slice(0, 10);
-  }
-}
+export { getDayKey, getDayStartMs, normalizeTimeZone };
 
 /* -------------------------------------------------------------------------- */
 /* Serialization                                                              */
@@ -341,6 +275,30 @@ async function getSwitches(accountId) {
   return Array.isArray(value) ? value : [];
 }
 
+/** Best-effort time zone for aggregates. Never throws - stats must not break timers. */
+async function aggregateTimeZone(accountId) {
+  try {
+    const prefs = await getPrefs(accountId);
+    return prefs.timeZone;
+  } catch (error) {
+    return DEFAULT_TIME_ZONE;
+  }
+}
+
+/** Runs an aggregate write without ever failing the timer action that triggered it. */
+async function safeAggregate(label, task) {
+  try {
+    await task();
+  } catch (error) {
+    console.warn(`[ContextPulse] Daily aggregate (${label}) skipped: ${error?.message || error}`);
+  }
+}
+
+async function getInterruptions(accountId) {
+  const value = await kvs.get(keyFor(accountId, SUFFIX.interruptions));
+  return Array.isArray(value) ? value : [];
+}
+
 async function getBlockedAlerts(accountId) {
   const value = await kvs.get(keyFor(accountId, SUFFIX.alerts));
   return Array.isArray(value) ? value : [];
@@ -369,6 +327,9 @@ async function recordContextSwitch(accountId, fromKey, toKey, at, existingSwitch
     .filter((item) => item && at - Number(item.at || 0) <= 24 * 60 * 60 * 1000)
     .slice(-MAX_SWITCHES);
   await kvs.set(keyFor(accountId, SUFFIX.switches), kept);
+  await safeAggregate('switch', async () =>
+    recordSwitchAggregate({ accountId, timeZone: await aggregateTimeZone(accountId), at }),
+  );
   return { entry, switches: kept };
 }
 
@@ -455,7 +416,7 @@ async function pruneSessions(accountId) {
 /**
  * Turns a finished timer into a persisted session with a pending worklog draft.
  */
-async function finalizeIntoSession({ accountId, timer, durationMs, endedAt, draft, switches }) {
+async function finalizeIntoSession({ accountId, timer, durationMs, endedAt, draft, switches, autoStopped = null }) {
   const seconds = roundWorklogSeconds(durationMs);
   const switchesLastHour = countSwitchesLastHour(switches, endedAt).length;
   const blockedBy = Array.isArray(timer.blockedBy) ? timer.blockedBy : [];
@@ -475,6 +436,7 @@ async function finalizeIntoSession({ accountId, timer, durationMs, endedAt, draf
     switchesInLastHour: switchesLastHour,
     wasBlocked: blockedBy.length > 0,
     blockedBy,
+    autoStopped: autoStopped ? { reason: String(autoStopped.reason || 'auto'), at: endedAt } : null,
     draftComment,
     comment: draftComment,
     worklog: {
@@ -490,6 +452,14 @@ async function finalizeIntoSession({ accountId, timer, durationMs, endedAt, draf
   };
   await saveSessionRecord(accountId, session);
   await pruneSessions(accountId);
+  await safeAggregate('session', async () =>
+    recordSessionAggregate({
+      accountId,
+      timeZone: await aggregateTimeZone(accountId),
+      endedAt,
+      durationMs,
+    }),
+  );
   return session;
 }
 
@@ -596,7 +566,7 @@ export async function startTimer({
     if (previousElapsedMs >= MIN_SESSION_MS) {
       let draft;
       try {
-        const previousDetail = await fetchIssueDetail(existing.issueKey);
+        const previousDetail = await fetchIssueDetail(existing.issueKey, { includeLinks: false });
         draft = previousDetail.worklogDraft;
       } catch (error) {
         draft = buildFallbackDraft(existing);
@@ -753,7 +723,7 @@ export async function resumeTimer({ accountId, now = Date.now() }) {
  * auto-generated worklog draft. The worklog itself is only sent to Jira after
  * the user reviews and confirms it (syncWorklog).
  */
-export async function stopTimer({ accountId, now = Date.now() }) {
+export async function stopTimer({ accountId, now = Date.now(), auto = null, asApp = false }) {
   const active = await getActiveTimer(accountId);
   if (!active) {
     return {
@@ -786,7 +756,7 @@ export async function stopTimer({ accountId, now = Date.now() }) {
 
   let draft;
   try {
-    const detail = await fetchIssueDetail(active.issueKey);
+    const detail = await fetchIssueDetail(active.issueKey, { includeLinks: false, asApp });
     draft = detail.worklogDraft || generateWorklogDraft(detail);
   } catch (error) {
     console.warn(`[ContextPulse] Using fallback draft for ${active.issueKey}: ${error?.message || error}`);
@@ -800,6 +770,7 @@ export async function stopTimer({ accountId, now = Date.now() }) {
     endedAt: now,
     draft,
     switches,
+    autoStopped: auto,
   });
 
   return {
@@ -914,6 +885,91 @@ export async function dismissSession({ accountId, sessionId, now = Date.now() })
   };
   await saveSessionRecord(accountId, updated);
   return { ok: true, session: publicSession(updated) };
+}
+
+/**
+ * Stops the user's timer when its issue was just resolved (called from the
+ * Jira issue-updated trigger, so Jira calls run as the app). The result is a
+ * normal pending worklog draft - nothing is ever logged automatically.
+ */
+export async function autoStopOnResolved({ accountId, issueKey, now = Date.now() }) {
+  const active = await getActiveTimer(accountId);
+  if (!active || active.issueKey !== issueKey) {
+    return { ok: true, stopped: false };
+  }
+  const result = await stopTimer({ accountId, now, auto: { reason: 'issue-resolved' }, asApp: true });
+  return { ...result, stopped: Boolean(result.session) || Boolean(result.shortSession) };
+}
+
+/**
+ * Tags a recorded context switch with the reason the user gives afterwards
+ * ("interruption", "blocked", "priority", "finished"). Changing the reason
+ * moves the count in the daily aggregate.
+ */
+export async function setSwitchReason({ accountId, at, reason }) {
+  const normalized = normalizeReason(reason);
+  if (!normalized) {
+    throw new Error('Choose one of: interruption, blocked, priority changed, finished the task.');
+  }
+  const switches = await getSwitches(accountId);
+  const index = switches.findIndex((entry) => Number(entry?.at) === Number(at));
+  if (index === -1) {
+    return { ok: false, error: 'That context switch is no longer in your history, so it could not be tagged.' };
+  }
+  const previous = switches[index].reason || null;
+  const updated = switches.map((entry, i) => (i === index ? { ...entry, reason: normalized } : entry));
+  await kvs.set(keyFor(accountId, SUFFIX.switches), updated);
+  await safeAggregate('switch-reason', async () =>
+    recordSwitchReasonAggregate({
+      accountId,
+      timeZone: await aggregateTimeZone(accountId),
+      at: Number(at),
+      reason: normalized,
+      previousReason: previous,
+    }),
+  );
+  return { ok: true, reason: normalized, previousReason: previous };
+}
+
+/**
+ * Records an interruption: the manual "I was interrupted" button, or a Jira
+ * event (mention / assignment) that arrived while a timer was running.
+ * Event-sourced interruptions only count while a timer is running and on a
+ * different issue, and are de-duplicated for 10 minutes.
+ */
+export async function logInterruption({ accountId, source = 'manual', issueKey = null, now = Date.now() }) {
+  const kind = ['manual', 'mention', 'assigned'].includes(source) ? source : 'manual';
+  const [active, existing] = await Promise.all([getActiveTimer(accountId), getInterruptions(accountId)]);
+
+  if (kind !== 'manual') {
+    if (!active || active.status !== 'running') {
+      return { ok: true, recorded: false, skipped: 'no-running-timer' };
+    }
+    if (issueKey && issueKey === active.issueKey) {
+      return { ok: true, recorded: false, skipped: 'same-issue' };
+    }
+    const duplicate = existing.find(
+      (entry) =>
+        entry.source === kind && entry.issueKey === (issueKey || null) && now - Number(entry.at || 0) < INTERRUPTION_DEDUPE_MS,
+    );
+    if (duplicate) {
+      return { ok: true, recorded: false, skipped: 'duplicate' };
+    }
+  }
+
+  const entry = {
+    at: now,
+    source: kind,
+    issueKey: issueKey || null,
+    activeIssueKey: active?.issueKey || null,
+  };
+  const kept = [...existing, entry].filter((item) => now - Number(item.at || 0) <= 7 * 24 * 60 * 60 * 1000).slice(-MAX_INTERRUPTIONS);
+  await kvs.set(keyFor(accountId, SUFFIX.interruptions), kept);
+  await safeAggregate('interruption', async () =>
+    recordInterruptionAggregate({ accountId, timeZone: await aggregateTimeZone(accountId), at: now, source: kind }),
+  );
+  const lastHour = kept.filter((item) => now - Number(item.at || 0) <= SWITCH_WINDOW_MS);
+  return { ok: true, recorded: true, entry, interruptionsLastHour: lastHour.length };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1071,6 +1127,17 @@ function computeStats({ sessions, activeTimer, switches, alerts, now, timeZone }
   };
 }
 
+/** Small read model of recent interruptions shared by the dashboard and polling snapshot. */
+export function summarizeInterruptions(entries, now = Date.now()) {
+  const list = Array.isArray(entries) ? entries : [];
+  const lastHour = list.filter((entry) => now - Number(entry?.at || 0) <= SWITCH_WINDOW_MS);
+  return {
+    lastHour: lastHour.length,
+    latest: list.length ? list[list.length - 1] : null,
+    recent: list.slice(-5).reverse(),
+  };
+}
+
 /**
  * Full dashboard read model used by the Focus Workspace and the Issue Context
  * panel. Refreshes the active timer's blocker snapshot from Jira (one call)
@@ -1078,11 +1145,12 @@ function computeStats({ sessions, activeTimer, switches, alerts, now, timeZone }
  */
 export async function getDashboard({ accountId, timeZone, now = Date.now() }) {
   const tz = await resolveTimeZone(accountId, timeZone);
-  const [activeRaw, switches, sessions, alerts] = await Promise.all([
+  const [activeRaw, switches, sessions, alerts, interruptions] = await Promise.all([
     getActiveTimer(accountId),
     getSwitches(accountId),
     listSessions(accountId, 60),
     getBlockedAlerts(accountId),
+    getInterruptions(accountId),
   ]);
 
   const warnings = [];
@@ -1130,6 +1198,7 @@ export async function getDashboard({ accountId, timeZone, now = Date.now() }) {
     stats,
     switchesLastHour,
     recentSwitches: switches.slice(-8).reverse(),
+    interruptions: summarizeInterruptions(interruptions, now),
     warnings,
     prefs: { timeZone: tz },
   };
@@ -1140,7 +1209,11 @@ export async function getDashboard({ accountId, timeZone, now = Date.now() }) {
  * Focus Workspace and Issue Context panel in sync across tabs and pages.
  */
 export async function getActiveSnapshot({ accountId, now = Date.now() }) {
-  const [active, switches] = await Promise.all([getActiveTimer(accountId), getSwitches(accountId)]);
+  const [active, switches, interruptions] = await Promise.all([
+    getActiveTimer(accountId),
+    getSwitches(accountId),
+    getInterruptions(accountId),
+  ]);
   const lastHour = countSwitchesLastHour(switches, now);
   return {
     serverNow: now,
@@ -1148,6 +1221,7 @@ export async function getActiveSnapshot({ accountId, now = Date.now() }) {
     switchesLastHour: lastHour.length,
     focusHealth: computeFocusHealth(lastHour.length),
     recentSwitches: switches.slice(-8).reverse(),
+    interruptions: summarizeInterruptions(interruptions, now),
   };
 }
 

@@ -19,15 +19,31 @@ import {
   fetchAssignedTasks,
   fetchCreatableProjects,
   fetchIssueTypes,
+  fetchStarterIssues,
 } from './services/jiraService.js';
+import { getProgress } from './services/progressService.js';
+import {
+  clearDemoData,
+  deleteAllUserData,
+  getSharing,
+  getUiState,
+  setUiState,
+  getTeamSummary,
+  getTrend,
+  seedDemoData,
+  setSharing,
+} from './services/insightsService.js';
 import {
   dismissSession,
   getActiveSnapshot,
   getDashboard,
   getIssueFocus,
+  getPrefs,
+  logInterruption,
   pauseTimer,
   resumeTimer,
   savePrefs,
+  setSwitchReason,
   startTimer,
   stopTimer,
   syncWorklog,
@@ -128,7 +144,124 @@ resolver.define(
   }, 'Could not load the issue types for this project.'),
 );
 
+resolver.define(
+  'getStarterIssues',
+  read(async ({ context }) => {
+    requireAccountId(context);
+    return fetchStarterIssues(8);
+  }, 'Could not load recent issues from your Jira projects.'),
+);
+
+resolver.define(
+  'getFocusTrend',
+  read(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    const prefs = await getPrefs(accountId);
+    return getTrend({ accountId, timeZone: payload?.timeZone || prefs.timeZone });
+  }, 'Could not load your focus trend.'),
+);
+
+resolver.define(
+  'getSharing',
+  read(async ({ context }) => {
+    const accountId = requireAccountId(context);
+    return { share: await getSharing(accountId) };
+  }, 'Could not load your sharing preference.'),
+);
+
+resolver.define(
+  'getProgress',
+  read(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    const prefs = await getPrefs(accountId);
+    return getProgress({ accountId, timeZone: payload?.timeZone || prefs.timeZone });
+  }, 'Could not load your progress.'),
+);
+
+resolver.define(
+  'getUiState',
+  read(async ({ context }) => getUiState(requireAccountId(context)), 'Could not load your settings.'),
+);
+
+resolver.define(
+  'setUiState',
+  write(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    const state = await setUiState({
+      accountId,
+      onboarded: typeof payload?.onboarded === 'boolean' ? payload.onboarded : undefined,
+      goalMinutes: payload?.goalMinutes,
+    });
+    return { ok: true, ...state };
+  }, 'Could not save your settings.'),
+);
+
+resolver.define(
+  'getTeamSummary',
+  read(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    const prefs = await getPrefs(accountId);
+    return getTeamSummary({ accountId, timeZone: payload?.timeZone || prefs.timeZone, days: payload?.days === 14 ? 14 : 7 });
+  }, 'Could not load the team focus summary.'),
+);
+
 /* ------------------------------ Writes ---------------------------------- */
+
+resolver.define(
+  'setSwitchReason',
+  write(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    return setSwitchReason({ accountId, at: payload?.at, reason: payload?.reason });
+  }, 'Could not save the reason for that switch.'),
+);
+
+resolver.define(
+  'logInterruption',
+  write(async ({ context }) => {
+    const accountId = requireAccountId(context);
+    return logInterruption({ accountId, source: 'manual' });
+  }, 'Could not log the interruption.'),
+);
+
+resolver.define(
+  'seedDemoData',
+  write(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    const prefs = await getPrefs(accountId);
+    const result = await seedDemoData({ accountId, timeZone: payload?.timeZone || prefs.timeZone });
+    return { ok: true, ...result };
+  }, 'Could not load sample data.'),
+);
+
+resolver.define(
+  'clearDemoData',
+  write(async ({ context }) => {
+    const accountId = requireAccountId(context);
+    const result = await clearDemoData({ accountId });
+    return { ok: true, ...result };
+  }, 'Could not remove sample data.'),
+);
+
+resolver.define(
+  'setSharing',
+  write(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    const result = await setSharing({ accountId, share: Boolean(payload?.share) });
+    return { ok: true, ...result };
+  }, 'Could not update your sharing preference.'),
+);
+
+resolver.define(
+  'deleteMyData',
+  write(async ({ payload, context }) => {
+    const accountId = requireAccountId(context);
+    if (payload?.confirm !== true) {
+      return { ok: false, error: 'Confirm that you want to delete all of your ContextPulse data.' };
+    }
+    const result = await deleteAllUserData(accountId);
+    return { ok: true, ...result };
+  }, 'Could not delete your data.'),
+);
 
 resolver.define(
   'startTimer',

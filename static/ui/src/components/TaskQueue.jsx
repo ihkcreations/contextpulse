@@ -24,7 +24,9 @@ const COLUMN_COUNT = 7;
 function AssigneeAvatar({ assignee, state }) {
   const [failed, setFailed] = useState(false);
   const displayName = assignee?.displayName || 'Unassigned';
-  const url = assignee?.avatarUrls?.['48x48'] || assignee?.avatarUrls?.['24x24'] || '';
+  // Initials only: remote avatar hosts would need egress permissions, which
+  // would make the app ineligible for Runs on Atlassian.
+  const url = '';
 
   useEffect(() => {
     setFailed(false);
@@ -93,6 +95,8 @@ export default function TaskQueue({
   onOpenIssue,
   onRetry,
   onCreateTask,
+  starter = null,
+  onStartStarter,
 }) {
   const unblocked = tasks.filter((task) => !task.isBlocked);
   const blockedCount = tasks.length - unblocked.length;
@@ -106,7 +110,7 @@ export default function TaskQueue({
   };
 
   return (
-    <section className="cp-card tq" aria-labelledby="tq-title">
+    <section className="cp-card tq" data-tour="queue" aria-labelledby="tq-title">
       <header className="cp-card__head tq__head">
         <div>
           <h2 id="tq-title" className="cp-card__title">
@@ -227,17 +231,55 @@ export default function TaskQueue({
             ) : tasks.length === 0 ? (
               <tr className="tq-tr">
                 <td className="tq-td tq-td--state" colSpan={COLUMN_COUNT}>
-                  <EmptyState icon="check" title="You're all clear">
-                    No assigned issues are open in Jira right now. New work will appear here as soon as it is assigned to
-                    you — or create a task with <strong>+ New task</strong>.
+                  <EmptyState
+                    art="focus"
+                    title="Nothing is assigned to you"
+                    action={
+                      <button type="button" className="cp-btn cp-btn--primary" onClick={onCreateTask}>
+                        <Icon name="plus" size={14} />
+                        New task
+                      </button>
+                    }
+                  >
+                    Pick a recent issue below to start a timer in under a minute, or create a task. New work appears
+                    here as soon as it is assigned to you.
                   </EmptyState>
+                  {starter && (starter.loading || starter.tasks.length > 0 || starter.error) ? (
+                    <div className="tq-starter" aria-label="Recent issues you can focus on">
+                      <h3 className="tq-starter__title">Recent issues in your Jira projects</h3>
+                      {starter.loading ? (
+                        <Skeleton width="100%" height={34} />
+                      ) : starter.error ? (
+                        <p className="tq-starter__error">{starter.error}</p>
+                      ) : (
+                        <ul>
+                          {starter.tasks.slice(0, 5).map((task) => (
+                            <li key={task.key}>
+                              <IssueKey>{task.key}</IssueKey>
+                              <span className="tq-starter__summary" title={task.summary}>{task.summary}</span>
+                              {task.isBlocked ? <Lozenge tone="red" icon="alert">Blocked</Lozenge> : null}
+                              <button
+                                type="button"
+                                className="cp-btn cp-btn--secondary cp-btn--sm"
+                                disabled={Boolean(busy)}
+                                onClick={() => onStartStarter && onStartStarter(task)}
+                              >
+                                <Icon name="play" size={11} />
+                                Start focus
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  ) : null}
                 </td>
               </tr>
             ) : visible.length === 0 ? (
               <tr className="tq-tr">
                 <td className="tq-td tq-td--state" colSpan={COLUMN_COUNT}>
                   <EmptyState
-                    icon="shield"
+                    art="path"
                     title="Every assigned issue is blocked"
                     action={
                       <button type="button" className="cp-btn cp-btn--secondary" onClick={() => onFilterChange && onFilterChange('all')}>
