@@ -1,0 +1,24 @@
+{
+  "name": "contextpulse",
+  "version": "1.0.0",
+  "description": "ContextPulse - context-aware focus timer, blocker detector and smart worklog companion for Jira (Forge app with Rovo agent).",
+  "private": true,
+  "license": "MIT",
+  "scripts": {
+    "build:ui": "npm --prefix static/ui run build",
+    "test": "node scripts/selftest.mjs && node scripts/integration-test.mjs",
+    "test:unit": "node scripts/selftest.mjs",
+    "test:integration": "node scripts/integration-test.mjs",
+    "preview:ui": "npm --prefix static/ui run build:preview && node static/ui/preview/serve.mjs",
+    "lint:forge": "forge lint",
+    "deploy": "forge deploy --non-interactive"
+  },
+  "dependencies": {
+    "@forge/api": "^8.6.1",
+    "@forge/kvs": "^2.1.5",
+    "@forge/resolver": "^2.0.2"
+  },
+  "devDependencies": {
+    "esbuild": "^0.21.5"
+  }
+}

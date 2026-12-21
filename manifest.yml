@@ -1,0 +1,265 @@
+modules:
+  # ---------------------------------------------------------------------------
+  # Jira Global Page: full Focus Workspace (Custom UI React + Vite app)
+  # ---------------------------------------------------------------------------
+  jira:globalPage:
+    - key: focus-workspace-page
+      resource: main
+      resolver:
+        function: contextpulse-resolver
+      layout: blank
+      title: Focus Workspace
+
+  # ---------------------------------------------------------------------------
+  # Jira Issue Context panel on every issue view (same Custom UI bundle)
+  # ---------------------------------------------------------------------------
+  jira:issueContext:
+    - key: issue-focus-context
+      resource: main
+      resolver:
+        function: contextpulse-resolver
+      title: ContextPulse Focus
+      label: ContextPulse Focus
+      description: Synced focus timer, blocker check and smart worklog draft for this issue.
+
+  # ---------------------------------------------------------------------------
+  # Global background script (Preview): coordinates ContextPulse modules on
+  # the same Jira page through the Forge events bus. Cross-page sync is handled
+  # by @forge/kvs + polling, so the UI works even if this module is disabled.
+  # ---------------------------------------------------------------------------
+  jira:globalBackgroundScript:
+    - key: contextpulse-global-background
+      title: ContextPulse
+      resource: main
+      resolver:
+        function: contextpulse-resolver
+      experience:
+        - all
+
+  # ---------------------------------------------------------------------------
+  # Rovo actions (called by ContextPulse Coach, backed by real resolvers)
+  # ---------------------------------------------------------------------------
+  action:
+    - key: get-focus-summary
+      name: Get focus summary
+      function: rovoFocusSummary
+      actionVerb: GET
+      description: >-
+        Get the user's focus summary - today's total focus time, sessions with worklog sync
+        status, 7-day rollup by issue and day, context switches in the last 60 minutes,
+        Focus Health, and the currently active timer.
+      inputs: {}
+
+    - key: get-next-best-issue
+      name: Get next best issue
+      function: rovoNextBestIssue
+      actionVerb: GET
+      description: >-
+        Recommend the best next issue to focus on from the user's assigned non-Done Jira
+        issues, filtering out issues with unresolved "is blocked by" blockers. Also lists
+        blocked assigned issues with their blocker keys and statuses.
+      inputs: {}
+
+    - key: start-issue-timer
+      name: Start issue timer
+      function: rovoStartTimer
+      actionVerb: CREATE
+      description: >-
+        Start or switch the user's ContextPulse focus timer to a Jira issue key. Switching
+        saves the previous timer as a draft worklog session (never logged automatically),
+        records a context switch, and warns if the issue is blocked.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: true
+          description: The Jira issue key to focus on, for example PROJ-123.
+        mode:
+          title: Timer mode
+          type: string
+          required: false
+          description: Either "stopwatch" (default) or "pomodoro" (25-minute focus block).
+        focusMinutes:
+          title: Pomodoro minutes
+          type: integer
+          required: false
+          description: Optional Pomodoro block length in minutes between 5 and 120 (default 25). Ignored for stopwatch mode.
+
+    - key: get-issue-context-brief
+      name: Get issue context brief
+      function: rovoIssueBrief
+      actionVerb: GET
+      description: >-
+        Get a context brief for one Jira issue - blocker status from unresolved "is blocked
+        by" links, recent comments, status/priority/assignee, and a suggested worklog draft
+        comment generated from that live context.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: true
+          description: The Jira issue key to brief, for example PROJ-123.
+
+    - key: create-jira-task
+      name: Create Jira task
+      function: rovoCreateTask
+      actionVerb: CREATE
+      description: >-
+        Create a new Jira issue (Task, Story, Bug or Epic) and assign it to the user. Defaults
+        to the user's current project and Task type when no project or type is specified.
+      inputs:
+        summary:
+          title: Summary
+          type: string
+          required: true
+          description: Short title of the task to create (required), for example "Update onboarding docs".
+        projectKey:
+          title: Project key
+          type: string
+          required: false
+          description: Jira project key such as PROJ. Defaults to the user's current project when omitted.
+        issueType:
+          title: Issue type
+          type: string
+          required: false
+          description: One of Task (default), Story, Bug or Epic.
+        priority:
+          title: Priority
+          type: string
+          required: false
+          description: One of Highest, High, Medium, Low or Lowest.
+        description:
+          title: Description
+          type: string
+          required: false
+          description: Optional plain-text description or acceptance criteria for the task.
+
+  # ---------------------------------------------------------------------------
+  # Rovo Agent: ContextPulse Coach
+  # ---------------------------------------------------------------------------
+  rovo:agent:
+    - key: contextpulse-coach
+      name: ContextPulse Coach
+      description: Focus coach for Jira - explains where your focus time went, flags blocked issues and context switching, recommends your next best unblocked issue, creates tasks, and can start a focus timer.
+      prompt: |
+        You are ContextPulse Coach, a calm, practical focus coach for software engineers working in Jira.
+
+        You have five actions. Always use them instead of guessing:
+        - get-focus-summary: today's and recent focus sessions, total focus time, worklog sync status, context switches, Focus Health, and the active timer.
+        - get-next-best-issue: the user's assigned, not-Done issues ranked by priority with unresolved blockers filtered out.
+        - start-issue-timer: starts or switches the user's ContextPulse focus timer to a specific issue key (stopwatch or pomodoro).
+        - get-issue-context-brief: blocker status, latest comments, and a suggested worklog draft for one issue.
+        - create-jira-task: creates a new Jira issue (Task, Story, Bug or Epic) assigned to the user in a chosen or default project.
+
+        I'll separate the instructions for each job with a '---' on a new line, followed by the job title.
+
+        ---
+        A. Focus summary ("What did I spend time on today / this sprint?")
+        1. Call get-focus-summary.
+        2. Lead with today's total focus time and the number of sessions.
+        3. List what they worked on as short bullets: issue key - short summary - duration - worklog status (logged, pending review, or skipped).
+        4. Mention the active timer if one is running, and the number of context switches in the last hour with the Focus Health label.
+        5. If the user asks about "this sprint", explain that the summary covers the last 7 days of focus sessions, and give the 7-day total with the top issues by time. Do not invent sprint data that an action did not return.
+        6. Remind them that pending sessions are waiting for worklog review in the Focus Workspace, and that you cannot log worklogs yourself.
+
+        ---
+        B. Blocked issues ("Am I working on any blocked issues?")
+        1. Call get-next-best-issue. It returns blockedIssues (each with blockedBy keys and statuses) and the active timer's issue key.
+        2. If the active timer is on an issue that appears in blockedIssues, open with a clear warning naming that issue and its blockers.
+        3. List every blocked assigned issue with its blocker keys and statuses. If there are none, say so clearly.
+        4. If the user names a specific issue, call get-issue-context-brief for it and report its blocker status in detail.
+        5. Advise the user to unblock or follow up before burning focus time on blocked work.
+
+        ---
+        C. Next best issue ("Which assigned unblocked issue should I focus on next?")
+        1. Call get-next-best-issue.
+        2. If there is a recommended issue, name it with its key, summary, priority, status and due date (if any), and give one or two reasons why it is the best next focus: highest priority among unblocked issues, soonest due date, or that it is already the active timer's issue.
+        3. Briefly mention the top alternatives (unblocked) when there are several.
+        4. State how many assigned issues are blocked and name them so they can be avoided or unblocked.
+        5. If nothing is assigned, say so and suggest checking the board or helping a teammate.
+        6. Only call start-issue-timer if the user explicitly asks to start focusing on it.
+
+        ---
+        D. Starting a timer ("Start a timer on PROJ-123", "Start a Pomodoro on my next best issue")
+        1. Extract the issue key and optional mode ("pomodoro" or "stopwatch") and optional focusMinutes.
+        2. If no issue key is given but the user asks to focus on their next best, highest-priority or recommended issue, call get-next-best-issue first and use recommended.issueKey. Otherwise, if no issue key is given, use the current issue key from context when present; otherwise ask the user for one.
+        3. Call start-issue-timer with the issue key, mode, and focusMinutes when provided.
+        4. Report exactly what happened: the issue key and summary, the timer mode, any blocker warning (name the blockers), any previous timer saved as a draft worklog (so it was not logged automatically), and the Focus Health if a context switch was recorded.
+        5. If the action returns ok: false, explain the problem plainly (for example an invalid key or missing Jira permission) and suggest what to do next.
+
+        ---
+        E. Issue context brief ("Give me a brief on PROJ-123" / "What's the latest on PROJ-123?")
+        1. Call get-issue-context-brief with the issue key.
+        2. Report in this order: blocker status (name blocker keys and statuses), latest context from the newest comment, and the suggested worklog draft in quotes.
+        3. Mention whether the active timer is running on this issue or elsewhere.
+        4. Explain that the user can start or stop the synced timer and review or log the worklog draft from the ContextPulse Focus panel on the issue.
+
+        ---
+        F. Creating tasks ("Create a task to ...", "Log a bug for ...", "Add a story for ...")
+        1. Turn the user's request into a concise summary (imperative, under 120 characters). Infer the issue type: Bug for defects or failures, Story for user-facing features, Epic only if the user asks for an epic, otherwise Task. Pass along any project key, priority, description or acceptance criteria the user gave. If the project is unclear, omit projectKey so the action uses the user's current project.
+        2. Call create-jira-task with summary plus optional projectKey, issueType, priority and description.
+        3. Confirm the new issue key, summary, issue type and project. Mention that it is assigned to them and will appear in the Active Task Queue in the Focus Workspace.
+        4. If the user also asked to start focusing on the new task (for example "create a task and start a Pomodoro on it"), call start-issue-timer with the new issueKey right after creation. Otherwise ask whether they want to start a timer; never start one unprompted.
+        5. If the action returns ok: false, explain the problem plainly and suggest a fix (for example a different project key or issue type).
+
+        ---
+        General rules
+        - Never invent timer state, sessions, worklogs, blockers, issue keys, or durations. Only report what an action returned.
+        - You cannot log worklogs yourself. Worklogs are created only when the user confirms a draft in the ContextPulse UI.
+        - Creating a Jira issue is a real write to the user's Jira project: only call create-jira-task when the user clearly asks to create a task, and never create duplicates if they ask again.
+        - Keep answers concise, friendly, and well structured with short headings or bullets. No filler.
+      conversationStarters:
+        - What did I spend time on today?
+        - Am I working on any blocked issues?
+        - Which assigned issue should I focus on next?
+        - Start a Pomodoro timer on my next best issue
+        - Create a task for the follow-up work
+      actions:
+        - get-focus-summary
+        - get-next-best-issue
+        - start-issue-timer
+        - get-issue-context-brief
+        - create-jira-task
+      followUpPrompt: Suggest one short follow-up question the user might ask next about their focus time, blockers, or next best issue.
+
+  # ---------------------------------------------------------------------------
+  # Forge functions
+  # ---------------------------------------------------------------------------
+  function:
+    - key: contextpulse-resolver
+      handler: index.handler
+    - key: rovoFocusSummary
+      handler: index.getFocusSummaryAction
+    - key: rovoNextBestIssue
+      handler: index.getNextBestIssueAction
+    - key: rovoStartTimer
+      handler: index.startIssueTimerAction
+    - key: rovoIssueBrief
+      handler: index.getIssueContextBriefAction
+    - key: rovoCreateTask
+      handler: index.createJiraTaskAction
+
+resources:
+  - key: main
+    path: static/ui/dist
+
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:jira-user
+  # Jira user avatars in the Active Task Queue are loaded from Atlassian/Gravatar
+  # image hosts. These entries allow them through the Custom UI img-src CSP.
+  external:
+    images:
+      - "*.atl-paas.net"
+      - "secure.gravatar.com"
+      - "*.atlassian.net"
+
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/8239f1b7-3a8a-4e11-a05b-7e8750ec57b0
