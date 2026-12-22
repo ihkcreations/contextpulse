@@ -181,6 +181,7 @@ export function useFocusEngine({ timeZone, notify, source = 'workspace', pollMs 
                 ...prev,
                 switchesLastHour: snap.switchesLastHour,
                 recentSwitches: snap.recentSwitches || prev.recentSwitches,
+                interruptions: snap.interruptions || prev.interruptions,
                 stats: {
                   ...prev.stats,
                   contextSwitchesLastHour: snap.switchesLastHour,

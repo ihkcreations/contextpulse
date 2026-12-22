@@ -17,6 +17,7 @@
 
 import {
   JiraApiError,
+  addIssueComment,
   createIssue,
   fetchAssignedTasks,
   fetchCreatableProjects,
@@ -29,8 +30,12 @@ import {
   buildFocusSummary,
   formatDurationMs,
   getActiveSnapshot,
+  getDayKey,
+  getPrefs,
+  listSessions,
   startTimer,
 } from './timerService.js';
+import { REASON_LABELS, getTrend } from './insightsService.js';
 
 /** Resolves the interacting user's accountId from the Forge function context. */
 export function resolveAccountId(context, payload) {
@@ -361,6 +366,9 @@ export async function getIssueContextBriefAction(payload, context) {
     } else {
       parts.push('No comments on the issue yet.');
     }
+    if ((issue.linkedPages || []).length > 0) {
+      parts.push(`Linked Confluence pages: ${issue.linkedPages.map((page) => `"${page.title}"`).join(', ')}.`);
+    }
     parts.push(`Suggested worklog draft: "${issue.worklogDraft}"`);
     if (activeTimer) {
       parts.push(
@@ -396,6 +404,8 @@ export async function getIssueContextBriefAction(payload, context) {
         created: comment.created,
         body: truncateText(comment.body, 240),
       })),
+      linkedPages: (issue.linkedPages || []).map((page) => ({ title: page.title, url: page.url })),
+      otherLinks: (issue.externalLinks || []).map((link) => ({ title: link.title, url: link.url })),
       draftWorklogComment: issue.worklogDraft,
       activeTimer: activeTimer
         ? { issueKey: activeTimer.issueKey, status: activeTimer.status, elapsedMs: activeTimer.elapsedMs }
@@ -529,4 +539,392 @@ export async function createJiraTaskAction(payload, context) {
   }
 }
 
-export const __testing = { extractIssueKey, isPomodoroMode, normalizeMinutes };
+/* -------------------------------------------------------------------------- */
+/* plan-my-day  (actionVerb: GET)                                             */
+/* -------------------------------------------------------------------------- */
+
+const DEFAULT_BLOCK_MINUTES = 50;
+
+/** Planned focus minutes for a task: remaining estimate when known, else two Pomodoros. */
+export function plannedMinutesFor(task) {
+  const remaining = Number(task?.timeTracking?.remainingEstimateSeconds);
+  if (Number.isFinite(remaining) && remaining > 0) {
+    return Math.min(90, Math.max(25, Math.round(remaining / 60 / 5) * 5));
+  }
+  return DEFAULT_BLOCK_MINUTES;
+}
+
+/** Orders tasks for the day: overdue, due today, then priority/due/updated. */
+export function orderForDay(tasks, today) {
+  const urgency = (task) => {
+    if (!task.dueDate) return 2;
+    if (task.dueDate < today) return 0;
+    if (task.dueDate === today) return 1;
+    return 2;
+  };
+  return [...tasks].sort((a, b) => {
+    const diff = urgency(a) - urgency(b);
+    if (diff !== 0) return diff;
+    const rank = (a.priority?.rank || 6) - (b.priority?.rank || 6);
+    if (rank !== 0) return rank;
+    const dueA = a.dueDate || '9999-12-31';
+    const dueB = b.dueDate || '9999-12-31';
+    return dueA < dueB ? -1 : dueA > dueB ? 1 : 0;
+  });
+}
+
+export async function planMyDayAction(payload, context) {
+  try {
+    const accountId = resolveAccountId(context, payload);
+    if (!accountId) {
+      return failure('I could not identify your Atlassian account for this action. Please try again from Jira.');
+    }
+    const rawHours = Number(payload?.hours);
+    const hours = Number.isFinite(rawHours) ? Math.min(10, Math.max(1, rawHours)) : 6;
+    const budget = Math.round(hours * 60);
+
+    const prefs = await getPrefs(accountId).catch(() => ({ timeZone: 'UTC' }));
+    const today = getDayKey(Date.now(), prefs.timeZone);
+    const { tasks } = await fetchAssignedTasks();
+    if (tasks.length === 0) {
+      return {
+        ok: true,
+        plan: [],
+        blockedFirst: [],
+        message: 'You have no assigned issues that are not Done, so there is nothing to plan. Check the board or create a task.',
+        guidance: 'Tell the user there is nothing assigned and suggest checking the board or creating a task.',
+      };
+    }
+
+    const unblocked = orderForDay(
+      tasks.filter((task) => !task.isBlocked),
+      today,
+    );
+    const blocked = orderForDay(
+      tasks.filter((task) => task.isBlocked),
+      today,
+    );
+
+    const plan = [];
+    let used = 0;
+    for (const task of unblocked) {
+      const minutes = plannedMinutesFor(task);
+      if (used + minutes > budget && plan.length > 0) continue;
+      used += minutes;
+      let reason = `${task.priority.name} priority`;
+      if (task.dueDate && task.dueDate < today) reason = `overdue since ${task.dueDate}`;
+      else if (task.dueDate === today) reason = 'due today';
+      plan.push({
+        order: plan.length + 1,
+        issueKey: task.key,
+        summary: task.summary,
+        priority: task.priority.name,
+        dueDate: task.dueDate,
+        minutes,
+        reason,
+      });
+      if (used >= budget) break;
+    }
+
+    const blockedFirst = blocked.slice(0, 3).map((task) => ({
+      issueKey: task.key,
+      summary: task.summary,
+      blockedBy: (task.blockedBy || []).map((blocker) => `${blocker.key} (${blocker.status?.name || 'Unresolved'})`),
+    }));
+
+    const scheduledKeys = new Set(plan.map((item) => item.issueKey));
+    const unscheduled = unblocked.filter((task) => !scheduledKeys.has(task.key)).length;
+    const parts = [
+      `Plan for ${hours}h: ${plan.length} focus block${plan.length === 1 ? '' : 's'}, ${used} minutes planned.`,
+    ];
+    if (plan[0]) {
+      parts.push(`Start with ${plan[0].issueKey} (${plan[0].reason}) and protect that first block from switching.`);
+    }
+    if (blockedFirst.length > 0) {
+      parts.push(`${blocked.length} assigned issue(s) are blocked - consider unblocking them early.`);
+    }
+
+    return {
+      ok: true,
+      hours,
+      plannedMinutes: used,
+      plan,
+      blockedFirst,
+      unscheduledCount: unscheduled,
+      message: parts.join(' '),
+      guidance:
+        'Present the plan as a short ordered list: issue key, short summary, minutes, reason. Mention blocked issues that need unblocking and offer to start a timer on the first block or to build an unblock plan. Do not start a timer unless the user asks.',
+    };
+  } catch (error) {
+    console.error('[ContextPulse] plan-my-day failed', error);
+    return failure(friendlyError(error));
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* get-unblock-plan  (actionVerb: GET)                                        */
+/* -------------------------------------------------------------------------- */
+
+async function describeBlockers(issue) {
+  const blockers = [];
+  for (const blocker of (issue.blockedBy || []).slice(0, 3)) {
+    let owner = null;
+    let updated = null;
+    try {
+      const detail = await fetchIssueDetail(blocker.key, { includeComments: false });
+      owner = detail.assignee ? { displayName: detail.assignee.displayName, accountId: detail.assignee.accountId } : null;
+      updated = detail.updated || null;
+    } catch (error) {
+      /* owner stays unknown; we can still describe the blocker */
+    }
+    blockers.push({
+      issueKey: blocker.key,
+      summary: truncateText(blocker.summary || '', 120),
+      status: blocker.status?.name || 'Unresolved',
+      owner,
+      lastUpdated: updated,
+    });
+  }
+  return blockers;
+}
+
+async function resolveBlockedIssueKey(accountId, payload) {
+  const explicit = extractIssueKey(payload);
+  if (explicit) return explicit;
+  const snapshot = await getActiveSnapshot({ accountId, now: Date.now() }).catch(() => null);
+  const activeKey = snapshot?.activeTimer?.issueKey;
+  if (activeKey && (snapshot.activeTimer.blockedBy || []).length > 0) return activeKey;
+  const { tasks } = await fetchAssignedTasks();
+  const blocked = sortBlocked(tasks);
+  return blocked[0]?.key || null;
+}
+
+function sortBlocked(tasks) {
+  return tasks
+    .filter((task) => task.isBlocked)
+    .sort((a, b) => (a.priority?.rank || 6) - (b.priority?.rank || 6));
+}
+
+export async function getUnblockPlanAction(payload, context) {
+  try {
+    const accountId = resolveAccountId(context, payload);
+    if (!accountId) {
+      return failure('I could not identify your Atlassian account for this action. Please try again from Jira.');
+    }
+    const issueKey = await resolveBlockedIssueKey(accountId, payload);
+    if (!issueKey) {
+      return {
+        ok: true,
+        blocked: false,
+        message: 'None of your assigned issues are blocked, so there is nothing to unblock right now.',
+        guidance: 'Tell the user nothing is blocked and suggest running plan-my-day.',
+      };
+    }
+    const issue = await fetchIssueDetail(issueKey, { includeComments: false });
+    if (!issue.isBlocked) {
+      return {
+        ok: true,
+        blocked: false,
+        issueKey,
+        message: `${issueKey} is not blocked - it has no unresolved "is blocked by" links.`,
+        guidance: 'Tell the user the issue is not blocked.',
+      };
+    }
+    const blockers = await describeBlockers(issue);
+    const first = blockers[0];
+    const who = first?.owner?.displayName ? `${first.owner.displayName}` : 'the owner';
+    const suggestedComment = first
+      ? `${issueKey} is blocked by this issue (${first.status}). Could ${who} share an ETA or what is needed to unblock it?`
+      : '';
+    return {
+      ok: true,
+      blocked: true,
+      issueKey,
+      summary: issue.summary,
+      blockers,
+      suggestedComment,
+      message:
+        `${issueKey} is blocked by ${blockers.map((b) => `${b.issueKey} (${b.status}${b.owner ? `, owner ${b.owner.displayName}` : ', unassigned'})`).join(', ')}. ` +
+        'You can nudge the blocker owner with a comment, or pick an unblocked issue meanwhile.',
+      guidance:
+        'List each blocker with status and owner, say how long since it was last updated when lastUpdated is present, and offer the suggested comment. Only call nudge-blocker if the user clearly asks you to post it.',
+    };
+  } catch (error) {
+    console.error('[ContextPulse] get-unblock-plan failed', error);
+    return failure(friendlyError(error));
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* nudge-blocker  (actionVerb: CREATE)                                        */
+/* -------------------------------------------------------------------------- */
+
+export async function nudgeBlockerAction(payload, context) {
+  try {
+    const accountId = resolveAccountId(context, payload);
+    if (!accountId) {
+      return failure('I could not identify your Atlassian account for this action. Please try again from Jira.');
+    }
+    const issueKey = await resolveBlockedIssueKey(accountId, payload);
+    if (!issueKey) {
+      return failure('Which blocked issue should I nudge the blocker for? Provide an issue key such as PROJ-123.');
+    }
+    const issue = await fetchIssueDetail(issueKey, { includeComments: false });
+    if (!issue.isBlocked) {
+      return failure(`${issueKey} is not blocked, so there is nobody to nudge.`);
+    }
+    const requested = normalizeIssueKey(String(payload?.blockerKey || ''));
+    const blocker = (issue.blockedBy || []).find((item) => item.key === requested) || issue.blockedBy[0];
+    const detail = await fetchIssueDetail(blocker.key, { includeComments: false });
+    const message = truncateText(payload?.message || '', 400) || 'Could you share an ETA or what is needed to unblock it?';
+
+    const parts = [];
+    if (detail.assignee?.accountId) {
+      parts.push({ mention: { accountId: detail.assignee.accountId, text: detail.assignee.displayName } }, ' ');
+    }
+    parts.push(`${issueKey} ("${truncateText(issue.summary, 80)}") is blocked by this issue. ${message}`);
+    const comment = await addIssueComment(blocker.key, parts);
+
+    return {
+      ok: true,
+      issueKey,
+      blockerKey: blocker.key,
+      commentId: comment.id,
+      mentioned: detail.assignee?.displayName || null,
+      message: `Posted a comment on ${blocker.key}${detail.assignee ? ` mentioning ${detail.assignee.displayName}` : ' (it has no assignee to mention)'} asking for an unblock update.`,
+      guidance: 'Confirm what was posted and where. Do not post again unless the user asks.',
+    };
+  } catch (error) {
+    console.error('[ContextPulse] nudge-blocker failed', error);
+    return failure(friendlyError(error));
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* post-handoff-note  (actionVerb: CREATE)                                    */
+/* -------------------------------------------------------------------------- */
+
+export async function postHandoffNoteAction(payload, context) {
+  try {
+    const accountId = resolveAccountId(context, payload);
+    if (!accountId) {
+      return failure('I could not identify your Atlassian account for this action. Please try again from Jira.');
+    }
+    const prefs = await getPrefs(accountId).catch(() => ({ timeZone: 'UTC' }));
+    const today = getDayKey(Date.now(), prefs.timeZone);
+    const [snapshot, sessions] = await Promise.all([
+      getActiveSnapshot({ accountId, now: Date.now() }).catch(() => null),
+      listSessions(accountId, 60),
+    ]);
+
+    let issueKey = extractIssueKey(payload) || snapshot?.activeTimer?.issueKey || null;
+    if (!issueKey) {
+      issueKey = sessions.find((session) => getDayKey(Number(session.endedAt), prefs.timeZone) === today)?.issueKey || null;
+    }
+    if (!issueKey) {
+      return failure('Which issue should the handoff note go on? Provide an issue key such as PROJ-123.');
+    }
+
+    const todays = sessions.filter(
+      (session) => session.issueKey === issueKey && getDayKey(Number(session.endedAt), prefs.timeZone) === today,
+    );
+    const focusMs = todays.reduce((sum, session) => sum + (Number(session.durationMs) || 0), 0);
+    const logged = todays.filter((session) => session.worklog?.status === 'logged').length;
+    const pending = todays.filter((session) => (session.worklog?.status || 'pending') === 'pending').length;
+    const issue = await fetchIssueDetail(issueKey, { includeComments: false });
+    const note = truncateText(payload?.note || '', 500);
+
+    const lines = [
+      `Focus handoff (${today}) - ${issue.status.name}.`,
+      todays.length > 0
+        ? ` Focused ${formatDurationMs(focusMs)} across ${todays.length} session${todays.length === 1 ? '' : 's'} (${logged} logged, ${pending} pending worklog).`
+        : ' No finished focus sessions recorded today.',
+    ];
+    if (issue.isBlocked) {
+      lines.push(` Blocked by ${issue.blockedBy.map((b) => `${b.key} (${b.status?.name || 'Unresolved'})`).join(', ')}.`);
+    }
+    if (note) {
+      lines.push(` Next: ${note}`);
+    }
+    const comment = await addIssueComment(issueKey, [lines.join('')]);
+
+    return {
+      ok: true,
+      issueKey,
+      commentId: comment.id,
+      focusLabel: formatDurationMs(focusMs),
+      sessionsToday: todays.length,
+      message: `Posted a handoff note on ${issueKey}: ${formatDurationMs(focusMs)} focused today across ${todays.length} session(s)${note ? ', with your next-step note' : ''}.`,
+      guidance: 'Confirm the issue key and what the note contained. Do not post it a second time unless asked.',
+    };
+  } catch (error) {
+    console.error('[ContextPulse] post-handoff-note failed', error);
+    return failure(friendlyError(error));
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* get-focus-trend  (actionVerb: GET)                                         */
+/* -------------------------------------------------------------------------- */
+
+export async function getFocusTrendAction(payload, context) {
+  try {
+    const accountId = resolveAccountId(context, payload);
+    if (!accountId) {
+      return failure('I could not identify your Atlassian account for this action. Please try again from Jira.');
+    }
+    const prefs = await getPrefs(accountId).catch(() => ({ timeZone: 'UTC' }));
+    const trend = await getTrend({ accountId, timeZone: prefs.timeZone, now: Date.now() });
+
+    if (!trend.hasData) {
+      return {
+        ok: true,
+        hasData: false,
+        message:
+          'There is no focus history yet. Finish a few timer sessions (or load sample data in the Focus Workspace) and ask again.',
+        guidance: 'Tell the user there is no history yet and how to build it.',
+      };
+    }
+
+    const { thisWeek, lastWeek, comparison } = trend;
+    const parts = [
+      `Last 7 days: ${formatDurationMs(thisWeek.focusMs)} of focus, ${thisWeek.switches} context switches${
+        thisWeek.switchesPerFocusHour !== null ? ` (${thisWeek.switchesPerFocusHour} per focus hour)` : ''
+      }, ${thisWeek.interruptions} interruptions logged.`,
+    ];
+    if (comparison) {
+      const word = comparison.direction === 'better' ? 'fewer' : comparison.direction === 'worse' ? 'more' : 'about the same';
+      parts.push(
+        comparison.direction === 'flat'
+          ? `Switching is about the same as the week before (${lastWeek.switchesPerFocusHour} per focus hour).`
+          : `That is ${Math.abs(comparison.switchesPerFocusHourChange)} ${word} switches per focus hour than the week before (${lastWeek.switchesPerFocusHour}).`,
+      );
+    }
+    const top = trend.reasons.find((item) => item.count > 0);
+    if (top) {
+      parts.push(`Most common tagged reason: ${REASON_LABELS[top.reason]} (${top.count}).`);
+    }
+    if (trend.hasDemo) {
+      parts.push('Some of these days are sample data loaded by the user, not real activity.');
+    }
+
+    return {
+      ok: true,
+      hasData: true,
+      thisWeek,
+      lastWeek,
+      comparison,
+      reasons: trend.reasons,
+      untaggedSwitches: trend.reasonsUnspecified,
+      containsSampleData: trend.hasDemo,
+      message: parts.join(' '),
+      guidance:
+        'Summarise the trend in two or three sentences. Be honest about limits: only context switches between issues made through the ContextPulse timer and interruptions logged by the user or detected from Jira mentions and assignments are counted. Do not claim this proves better concentration. If containsSampleData is true, say so.',
+    };
+  } catch (error) {
+    console.error('[ContextPulse] get-focus-trend failed', error);
+    return failure(friendlyError(error));
+  }
+}
+
+export const __testing = { extractIssueKey, isPomodoroMode, normalizeMinutes, plannedMinutesFor, orderForDay };

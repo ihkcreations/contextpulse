@@ -1,5 +1,7 @@
 import React from 'react';
+import EmptyArt from './EmptyArt';
 import Icon from './Icons';
+import Logo from './Logo';
 import { healthTone } from '../utils/format';
 
 export function Spinner({ size = 14, className = '' }) {
@@ -35,12 +37,16 @@ export function Skeleton({ width = '100%', height = 14, radius = 4, className = 
   );
 }
 
-export function EmptyState({ icon = 'info', title, children, action, compact = false }) {
+export function EmptyState({ icon = 'info', art, title, children, action, compact = false }) {
   return (
-    <div className={`cp-empty ${compact ? 'cp-empty--compact' : ''}`}>
-      <span className="cp-empty__icon">
-        <Icon name={icon} size={compact ? 18 : 22} />
-      </span>
+    <div className={`cp-empty ${compact ? 'cp-empty--compact' : ''} ${art ? 'cp-empty--art' : ''}`}>
+      {art ? (
+        <EmptyArt name={art} size={compact ? 120 : 160} />
+      ) : (
+        <span className="cp-empty__icon">
+          <Icon name={icon} size={compact ? 18 : 22} />
+        </span>
+      )}
       <div className="cp-empty__body">
         {title ? <div className="cp-empty__title">{title}</div> : null}
         {children ? <div className="cp-empty__text">{children}</div> : null}
@@ -110,7 +116,7 @@ export function PulseLoader({ label = 'Loading ContextPulse...' }) {
   return (
     <div className="cp-boot">
       <span className="cp-boot__mark">
-        <Icon name="pulse" size={26} />
+        <Logo size={44} />
       </span>
       <span className="cp-boot__label">{label}</span>
     </div>

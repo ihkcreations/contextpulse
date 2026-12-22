@@ -5,6 +5,8 @@ import { formatDuration, statusCategoryColor, truncate } from '../utils/format';
 
 /** Daily focus time breakdown by issue, rendered with lightweight CSS bars. */
 export default function FocusBreakdownChart({
+  onStartFocus,
+  startLabel,
   breakdown = [],
   totalMs = 0,
   loading = false,
@@ -55,7 +57,19 @@ export default function FocusBreakdownChart({
           ))}
         </div>
       ) : items.length === 0 ? (
-        <EmptyState compact icon="chart" title="No focus time today yet">
+        <EmptyState
+          compact
+          art="chart"
+          title="No focus time today yet"
+          action={
+            onStartFocus ? (
+              <button type="button" className="cp-btn cp-btn--primary" onClick={onStartFocus}>
+                <Icon name="play" size={12} />
+                {startLabel || 'Start a focus session'}
+              </button>
+            ) : null
+          }
+        >
           Start the floating timer or focus an issue to see your daily time breakdown here.
         </EmptyState>
       ) : (

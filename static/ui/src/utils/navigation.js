@@ -41,3 +41,17 @@ export async function openJiraIssue(issueKey) {
     error: `Could not open ${key} in Jira here. Open it from Jira's search or your board instead.`,
   };
 }
+
+/** Opens a linked page (for example Confluence) in a new tab. Never throws. */
+export async function openExternalLink(url) {
+  try {
+    const parsed = new URL(String(url || ''));
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { ok: false, error: 'Only web links can be opened from here.' };
+    }
+    await router.open(parsed.toString());
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: 'Could not open that link from here.' };
+  }
+}

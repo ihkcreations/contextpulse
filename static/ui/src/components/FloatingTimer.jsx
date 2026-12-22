@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Icon from './Icons';
+import Logo from './Logo';
 import { IssueKey, Skeleton, Spinner } from './ui';
 import { formatClock, formatTimeOfDay, truncate } from '../utils/format';
 
@@ -411,7 +412,7 @@ export default function FloatingTimer({
         </span>
         <span className="ft-brand">
           <span className="ft-brand__mark">
-            <Icon name="pulse" size={13} strokeWidth={2} />
+            <Logo size={18} />
           </span>
           ContextPulse
         </span>

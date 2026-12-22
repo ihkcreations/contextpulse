@@ -56,14 +56,14 @@ export const kvs = {
 `;
 
 const API_STUB = `
-const api = {
-  asUser() {
-    return {
-      async requestJira(path, options = {}) {
-        return globalThis.__CP_TEST__.jiraRequest(path, options);
-      },
-    };
+const make = (as) => ({
+  async requestJira(path, options = {}) {
+    return globalThis.__CP_TEST__.jiraRequest(path, options, as);
   },
+});
+const api = {
+  asUser() { return make('user'); },
+  asApp() { return make('app'); },
 };
 export const route = (strings, ...values) => strings.reduce((acc, s, i) => acc + s + (i < values.length ? encodeURIComponent(values[i]) : ''), '');
 export default api;
@@ -158,6 +158,19 @@ function makeHarness() {
     },
   };
 
+  // Issues readable by key but NOT returned by the assigned-issues search.
+  const extraIssues = {
+    'T-9': {
+      id: '109', key: 'T-9',
+      fields: {
+        summary: 'Upgrade Redis', issuetype: { name: 'Task' }, status: { name: 'In Progress', statusCategory: { key: 'indeterminate', name: 'In Progress' } },
+        priority: { name: 'High', id: '2' }, assignee: { displayName: 'Dana Wu', accountId: 'dana-1' }, reporter: { displayName: 'Priya' },
+        project: { key: 'T', name: 'Test Project' }, labels: [], duedate: null, updated: '2026-12-21T09:00:00.000+0000', created: '2026-12-02T09:00:00.000+0000',
+        issuelinks: [],
+      },
+    },
+  };
+
   const comments = {
     'T-2': [
       { id: 'c2', author: { displayName: 'Dana Wu' }, created: '2026-12-21T08:00:00.000+0000', body: ADF('Waiting on the Redis upgrade before touching the cache layer.') },
@@ -195,7 +208,7 @@ function makeHarness() {
     }
     let m = requestPath.match(/^\/rest\/api\/3\/issue\/([^/?]+)\?fields=/);
     if (m && method === 'GET') {
-      const issue = issues[decodeURIComponent(m[1])];
+      const issue = issues[decodeURIComponent(m[1])] || extraIssues[decodeURIComponent(m[1])];
       if (!issue) return respond(404, { errorMessages: ['Issue does not exist or you do not have permission to see it.'], errors: {} });
       return respond(200, issue);
     }
@@ -203,6 +216,20 @@ function makeHarness() {
     if (m && method === 'GET') {
       const key = decodeURIComponent(m[1]);
       return respond(200, { comments: comments[key] || [], total: (comments[key] || []).length });
+    }
+    m = requestPath.match(/^\/rest\/api\/3\/issue\/([^/?]+)\/remotelink$/);
+    if (m && method === 'GET') {
+      const key = decodeURIComponent(m[1]);
+      const links = (test.remoteLinks && test.remoteLinks[key]) || [];
+      return respond(200, links);
+    }
+    m = requestPath.match(/^\/rest\/api\/3\/issue\/([^/?]+)\/comment$/);
+    if (m && method === 'POST') {
+      const key = decodeURIComponent(m[1]);
+      if (!issues[key] && !extraIssues[key]) return respond(404, { errorMessages: ['Issue does not exist'], errors: {} });
+      test.postedComments = test.postedComments || [];
+      test.postedComments.push({ key, body });
+      return respond(201, { id: String(9000 + test.postedComments.length), body: body.body });
     }
     if (requestPath === '/rest/api/3/project/search?maxResults=50' && method === 'GET') {
       return respond(200, {
@@ -368,9 +395,9 @@ const backdateActiveTimer = (ms) => {
 console.log('ContextPulse backend integration');
 
 await test('manifest handler exports all resolvers and Rovo action handlers', () => {
-  const expected = ['getDashboard', 'getAssignedTasks', 'getIssueFocus', 'getActiveSnapshot', 'startTimer', 'pauseTimer', 'resumeTimer', 'stopTimer', 'syncWorklog', 'dismissSession', 'savePrefs', 'getCreateTaskOptions', 'getProjectIssueTypes', 'createTask'];
+  const expected = ['getDashboard', 'getAssignedTasks', 'getIssueFocus', 'getActiveSnapshot', 'startTimer', 'pauseTimer', 'resumeTimer', 'stopTimer', 'syncWorklog', 'dismissSession', 'savePrefs', 'getCreateTaskOptions', 'getProjectIssueTypes', 'createTask', 'getStarterIssues', 'getFocusTrend', 'getSharing', 'getTeamSummary', 'setSwitchReason', 'logInterruption', 'seedDemoData', 'clearDemoData', 'setSharing', 'deleteMyData'];
   for (const name of expected) assert.equal(typeof resolverDefs[name], 'function', `missing resolver ${name}`);
-  for (const name of ['getFocusSummaryAction', 'getNextBestIssueAction', 'startIssueTimerAction', 'getIssueContextBriefAction', 'createJiraTaskAction']) {
+  for (const name of ['getFocusSummaryAction', 'getNextBestIssueAction', 'startIssueTimerAction', 'getIssueContextBriefAction', 'createJiraTaskAction', 'planMyDayAction', 'getUnblockPlanAction', 'nudgeBlockerAction', 'postHandoffNoteAction', 'getFocusTrendAction', 'issueEventHandler']) {
     assert.equal(typeof bundle[name], 'function', `missing action ${name}`);
   }
 });
@@ -1035,6 +1062,169 @@ await test('Rovo can create a task and start a timer on it (chained flow)', asyn
   assert.equal(brief.ok, true);
   assert.equal(brief.isBlocked, false);
   assert.equal(brief.activeTimer.issueKey, created.issueKey);
+});
+
+/* ------------------- insights, interruptions, team, new Rovo actions ------------------- */
+
+const ACCOUNT_B = 'user-2';
+const ctxB = { accountId: ACCOUNT_B };
+
+await test('getStarterIssues returns recent open issues for a first-run user', async () => {
+  const res = await callResolver('getStarterIssues');
+  assert.equal(res.__error, undefined);
+  assert.ok(Array.isArray(res.issues) || Array.isArray(res.tasks), 'returns a list');
+});
+
+await test('switch reason: switching issues is recorded and a reason can be attached', async () => {
+  await callResolver('stopTimer', { timeZone: 'UTC' }).catch(() => null);
+  const a = await callResolver('startTimer', { issueKey: 'T-1', mode: 'stopwatch' });
+  assert.equal(a.ok, true);
+  backdateActiveTimer(12 * 60 * 1000);
+  const b = await callResolver('startTimer', { issueKey: 'T-3', mode: 'stopwatch' });
+  assert.equal(b.ok, true);
+  assert.ok(b.contextSwitch && b.contextSwitch.at, 'switch carries a timestamp');
+  const bad = await callResolver('setSwitchReason', { at: b.contextSwitch.at, reason: 'because' });
+  assert.ok(bad.ok === false || bad.__error, 'unknown reasons are rejected');
+  const ok = await callResolver('setSwitchReason', { at: b.contextSwitch.at, reason: 'blocked' });
+  assert.equal(ok.__error, undefined);
+  assert.notEqual(ok.ok, false);
+  const trend = await callResolver('getFocusTrend', { timeZone: 'UTC' });
+  assert.equal(trend.__error, undefined);
+  const reasons = JSON.stringify(trend.reasons || trend);
+  assert.match(reasons, /blocked/);
+});
+
+await test('logInterruption records an interruption while a timer is running', async () => {
+  const res = await callResolver('logInterruption');
+  assert.equal(res.__error, undefined);
+  const snap = await callResolver('getActiveSnapshot');
+  assert.ok(snap.interruptions && snap.interruptions.lastHour >= 1, 'interruption visible in snapshot');
+});
+
+await test('event handler: mention/assignment log interruptions; resolve auto-stops the timer into a pending draft', async () => {
+  const mention = await bundle.issueEventHandler({
+    eventType: 'avi:jira:mentioned:issue', atlassianId: 'someone-else', issue: { key: 'T-4' }, mentionedAccountIds: [ACCOUNT],
+  });
+  assert.equal(mention.handled, true);
+  const self = await bundle.issueEventHandler({ eventType: 'avi:jira:mentioned:issue', atlassianId: ACCOUNT, issue: { key: 'T-4' }, mentionedAccountIds: [ACCOUNT] });
+  assert.equal(self.recorded, 0);
+  const unrelated = await bundle.issueEventHandler({ eventType: 'avi:jira:created:issue', issue: { key: 'T-4' } });
+  assert.equal(unrelated.handled, false);
+
+  // Not resolved yet / other issue: timer keeps running
+  const wrongIssue = await bundle.issueEventHandler({
+    eventType: 'avi:jira:updated:issue', atlassianId: ACCOUNT,
+    issue: { key: 'T-4', fields: { status: { statusCategory: { key: 'done' } } } },
+    changelog: { items: [{ field: 'status' }] },
+  });
+  assert.equal(wrongIssue.stopped, 0);
+  assert.ok(harness.store.get(ACTIVE_KEY), 'timer still active');
+
+  backdateActiveTimer(10 * 60 * 1000);
+  const resolved = await bundle.issueEventHandler({
+    eventType: 'avi:jira:updated:issue', atlassianId: ACCOUNT,
+    issue: { key: 'T-3', fields: { status: { statusCategory: { key: 'done' } }, assignee: { accountId: ACCOUNT } } },
+    changelog: { items: [{ field: 'status' }] },
+  });
+  assert.equal(resolved.stopped, 1);
+  assert.equal(harness.store.get(ACTIVE_KEY), undefined, 'timer stopped');
+  const dash = await callResolver('getDashboard', { timeZone: 'UTC' });
+  const draft = dash.sessions.find((x) => x.issueKey === 'T-3');
+  assert.ok(draft, 'session kept');
+  assert.equal(draft.worklogStatus || draft.syncStatus || 'pending', 'pending');
+  assert.ok(!harness.worklogs.some((w) => w.key === 'T-3'), 'never auto-logged');
+});
+
+await test('sample data can be loaded, is labelled, and cleared without touching real data', async () => {
+  const before = await callResolver('getFocusTrend', { timeZone: 'UTC' });
+  const seeded = await callResolver('seedDemoData', { timeZone: 'UTC' });
+  assert.equal(seeded.ok, true);
+  const trend = await callResolver('getFocusTrend', { timeZone: 'UTC' });
+  assert.equal(trend.hasDemo, true);
+  assert.ok(JSON.stringify(trend).length > JSON.stringify(before).length);
+  const cleared = await callResolver('clearDemoData');
+  assert.equal(cleared.ok, true);
+  const after = await callResolver('getFocusTrend', { timeZone: 'UTC' });
+  assert.notEqual(after.hasDemo, true);
+});
+
+await test('team summary is opt-in, aggregate only and flags small groups', async () => {
+  const notShared = await callResolver('getTeamSummary', { days: 7 });
+  assert.equal(notShared.__error, undefined);
+  assert.equal((await callResolver('getSharing')).share, false);
+  assert.equal((await callResolver('setSharing', { share: true })).ok, true);
+  assert.equal((await callResolver('getSharing')).share, true);
+  await callResolver('seedDemoData', { timeZone: 'UTC' }, ctxB);
+  assert.equal((await callResolver('setSharing', { share: true }, ctxB)).ok, true);
+  const summary = await callResolver('getTeamSummary', { days: 7 });
+  assert.equal(summary.__error, undefined);
+  const text = JSON.stringify(summary);
+  assert.ok(!text.includes(ACCOUNT_B) && !text.includes('"user-1"'), 'no account ids leak into the team view');
+  assert.ok(!/T-\d+/.test(JSON.stringify({ ...summary, topBlockers: undefined })), 'no issue-level data besides blocker counts');
+  await callResolver('clearDemoData', {}, ctxB);
+});
+
+await test('Rovo plan-my-day orders unblocked work and sets blocked issues aside', async () => {
+  const res = await bundle.planMyDayAction({ hours: 4 }, rovoContext);
+  assert.equal(res.ok, true);
+  assert.ok(res.plan.length >= 1);
+  assert.ok(!res.plan.some((p) => p.issueKey === 'T-2'), 'blocked issue is not scheduled');
+  assert.equal(res.plan[0].issueKey, 'T-1');
+  assert.ok(res.plannedMinutes <= 4 * 60 + 60);
+  assert.ok(res.blockedFirst.some((b) => b.issueKey === 'T-2'));
+});
+
+await test('Rovo get-unblock-plan lists blockers; nudge-blocker posts a real @mention comment once asked', async () => {
+  const plan = await bundle.getUnblockPlanAction({ issueKey: 'T-2' }, rovoContext);
+  assert.equal(plan.ok, true);
+  assert.match(JSON.stringify(plan), /T-9/);
+  const notBlocked = await bundle.nudgeBlockerAction({ issueKey: 'T-1' }, rovoContext);
+  assert.equal(notBlocked.ok, false);
+  assert.ok(!harness.postedComments, 'nothing posted for a non-blocked issue');
+  const nudge = await bundle.nudgeBlockerAction({ issueKey: 'T-2', message: 'Is Friday realistic?' }, rovoContext);
+  assert.equal(nudge.ok, true);
+  assert.equal(nudge.blockerKey, 'T-9');
+  const posted = harness.postedComments.at(-1);
+  assert.equal(posted.key, 'T-9');
+  assert.match(JSON.stringify(posted.body), /"type":"mention"/);
+  assert.match(JSON.stringify(posted.body), /dana-1/);
+  assert.match(JSON.stringify(posted.body), /Is Friday realistic/);
+});
+
+await test('Rovo post-handoff-note posts a summary comment and validates input', async () => {
+  const missing = await bundle.postHandoffNoteAction({ issueKey: 'T-404' }, rovoContext);
+  assert.equal(missing.ok, false);
+  const res = await bundle.postHandoffNoteAction({ issueKey: 'T-3', note: 'Pick up the docs review tomorrow.' }, rovoContext);
+  assert.equal(res.ok, true);
+  const posted = harness.postedComments.at(-1);
+  assert.equal(posted.key, 'T-3');
+  assert.match(JSON.stringify(posted.body), /Pick up the docs review tomorrow/);
+});
+
+await test('Rovo get-focus-trend and issue brief include honest limits and linked pages', async () => {
+  const trend = await bundle.getFocusTrendAction({}, rovoContext);
+  assert.equal(trend.ok, true);
+  harness.remoteLinks = {
+    'T-1': [
+      { id: 1, object: { url: 'https://example.atlassian.net/wiki/spaces/ENG/pages/123/Design', title: 'Design doc', icon: { title: 'Confluence' } }, application: { type: 'com.atlassian.confluence', name: 'Confluence' } },
+      { id: 2, object: { url: 'https://github.com/org/repo/pull/7', title: 'PR 7' }, application: { name: 'GitHub' } },
+    ],
+  };
+  const brief = await bundle.getIssueContextBriefAction({ issueKey: 'T-1' }, rovoContext);
+  assert.equal(brief.ok, true);
+  assert.match(JSON.stringify(brief), /Design doc/);
+  assert.match(JSON.stringify(brief), /Linked Confluence/i);
+});
+
+await test('deleteMyData requires confirmation, then removes every key and unregisters from the team', async () => {
+  const refused = await callResolver('deleteMyData', {});
+  assert.notEqual(refused.ok, true);
+  assert.ok([...harness.store.keys()].some((k) => k.startsWith(`cp:v1:${ACCOUNT}:`)));
+  const done = await callResolver('deleteMyData', { confirm: true });
+  assert.equal(done.ok, true);
+  assert.deepEqual([...harness.store.keys()].filter((k) => k.startsWith(`cp:v1:${ACCOUNT}:`)), []);
+  const registry = JSON.stringify(harness.store.get('cp:v1:team:members') || {});
+  assert.ok(!registry.includes(ACCOUNT + '"'), 'removed from team registry');
 });
 
 console.log(`\n${passed} checks passed, ${failures.length} failed.`);

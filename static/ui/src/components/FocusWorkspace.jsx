@@ -2,23 +2,35 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { callResolver, getTimeZone } from '../api';
 import { useAssignedTasks } from '../hooks/useAssignedTasks';
 import { useFocusEngine } from '../hooks/useFocusEngine';
+import { useUiState } from '../hooks/useUiState';
+import { useStarterIssues } from '../hooks/useStarterIssues';
 import { useToasts } from '../hooks/useToasts';
 import { showJiraFlag } from '../utils/bridge';
-import { extractErrorMessage, formatDuration, liveActiveTodayMs, pluralize, truncate } from '../utils/format';
-import { DEFAULT_COACH_PROMPT, openContextPulseCoach } from '../utils/rovo';
+import { extractErrorMessage, formatClock, formatDuration, liveActiveTodayMs, pluralize, truncate } from '../utils/format';
+import { DEFAULT_COACH_PROMPT, TREND_PROMPT_CHIPS, openContextPulseCoach } from '../utils/rovo';
 import { openJiraIssue } from '../utils/navigation';
+import AppTabs from './AppTabs';
+import Onboarding from './Onboarding';
+import CoachPage from './CoachPage';
+import Progress from './Progress';
+import { startTour } from '../utils/tour';
 import BlockerConfirmDialog from './BlockerConfirmDialog';
 import CreateTaskModal from './CreateTaskModal';
 import FloatingTimer from './FloatingTimer';
 import FocusBreakdownChart from './FocusBreakdownChart';
 import FocusInsights from './FocusInsights';
+import FocusTrend from './FocusTrend';
+import PrivacyCard from './PrivacyCard';
+import SwitchReasonPrompt from './SwitchReasonPrompt';
+import TeamFocus from './TeamFocus';
 import Icon from './Icons';
+import Logo from './Logo';
 import KpiBar from './KpiBar';
 import RecentSessions from './RecentSessions';
 import TaskQueue from './TaskQueue';
 import Toasts from './Toasts';
 import WorklogDraftModal from './WorklogDraftModal';
-import { ErrorBanner, FocusHealthPill, InfoBanner, Spinner } from './ui';
+import { EmptyState, ErrorBanner, FocusHealthPill, InfoBanner, Spinner } from './ui';
 
 /**
  * Focus Workspace - the Jira Global Page (jira:globalPage "focus-workspace-page").
@@ -52,6 +64,10 @@ export default function FocusWorkspace({ context }) {
     dismissSession,
   } = engine;
 
+  const ui = useUiState();
+  const [tab, setTab] = useState('today');
+  const [progress, setProgress] = useState({ data: null, loading: true, error: null });
+  const [tourOpen, setTourOpen] = useState(false);
   const [filter, setFilter] = useState('all');
   const [draftSession, setDraftSession] = useState(null);
   const [blockerPrompt, setBlockerPrompt] = useState(null);
@@ -62,10 +78,24 @@ export default function FocusWorkspace({ context }) {
   const [createOptionsLoading, setCreateOptionsLoading] = useState(false);
   const [createOptionsError, setCreateOptionsError] = useState(null);
 
+  const [reasonPrompt, setReasonPrompt] = useState(null);
+  const [reasonBusy, setReasonBusy] = useState(false);
+  const [trend, setTrend] = useState({ data: null, loading: true, error: null });
+  const [trendBusy, setTrendBusy] = useState(false);
+  const [sharing, setSharing] = useState({ share: false, busy: false });
+  const [team, setTeam] = useState({ data: null, loading: false });
+  const [deleting, setDeleting] = useState(false);
+  const [interruptBusy, setInterruptBusy] = useState(false);
+  const lastInterruptionRef = useRef(null);
+
   const localStartIdRef = useRef(null);
   const seenTimerIdRef = useRef(null);
 
-  const tasks = taskState.tasks;
+  // First run: with nothing assigned, fall back to recent open issues so a
+  // timer can start within a minute. Assigned work always wins when it exists.
+  const assignedTasks = taskState.tasks;
+  const starter = useStarterIssues(!taskState.loading && !taskState.error && assignedTasks.length === 0);
+  const tasks = assignedTasks.length > 0 ? assignedTasks : starter.tasks;
   const stats = dashboard?.stats || null;
 
   // Live "today" figures shared by the KPI card, the Task Queue table and the
@@ -140,6 +170,14 @@ export default function FocusWorkspace({ context }) {
           title: 'Blocked issue in focus',
           description: `${issue.key} is blocked by ${blockers}.`,
           type: 'warning',
+        });
+      }
+
+      if (res.contextSwitch && res.contextSwitch.at) {
+        setReasonPrompt({
+          at: res.contextSwitch.at,
+          fromKey: res.contextSwitch.fromKey,
+          toKey: res.contextSwitch.toKey,
         });
       }
 
@@ -504,6 +542,181 @@ export default function FocusWorkspace({ context }) {
     }
   }, [refreshDashboard, taskState]);
 
+  /* ------------------------ Trend, reasons, interruptions ------------------------ */
+  const loadTrend = useCallback(async () => {
+    callResolver('getProgress', { timeZone })
+      .then((data) => setProgress({ data, loading: false, error: null }))
+      .catch((err) =>
+        setProgress((prev) => ({ ...prev, loading: false, error: extractErrorMessage(err, 'Could not load your progress.') })),
+      );
+    try {
+      const data = await callResolver('getFocusTrend', { timeZone });
+      setTrend({ data, loading: false, error: null });
+    } catch (err) {
+      setTrend((prev) => ({ ...prev, loading: false, error: extractErrorMessage(err, 'Could not load your focus trend.') }));
+    }
+  }, [timeZone]);
+
+  const loadTeam = useCallback(async () => {
+    setTeam((prev) => ({ ...prev, loading: true }));
+    try {
+      const data = await callResolver('getTeamSummary', { timeZone, days: 7 });
+      setTeam({ data, loading: false });
+    } catch (err) {
+      setTeam({ data: null, loading: false });
+    }
+  }, [timeZone]);
+
+  useEffect(() => {
+    loadTrend();
+    (async () => {
+      try {
+        const res = await callResolver('getSharing');
+        setSharing({ share: Boolean(res?.share), busy: false });
+        if (res?.share) loadTeam();
+      } catch (err) {
+        /* sharing stays off when it cannot be read */
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [timeZone]);
+
+  // Keep the trend current as sessions finish or a timer starts/stops.
+  const sessionCount = dashboard?.sessions?.length || 0;
+  const timerId = activeTimer?.id || '';
+  useEffect(() => {
+    if (!loading) loadTrend();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionCount, timerId]);
+
+  // Surface interruptions that arrive from Jira events (mentions, assignments).
+  const latestInterruption = dashboard?.interruptions?.latest || null;
+  useEffect(() => {
+    const at = latestInterruption?.at || null;
+    if (!at) return;
+    if (lastInterruptionRef.current === null) {
+      lastInterruptionRef.current = at;
+      return;
+    }
+    if (at !== lastInterruptionRef.current) {
+      lastInterruptionRef.current = at;
+      if (latestInterruption.source === 'mention' || latestInterruption.source === 'assigned') {
+        const what = latestInterruption.source === 'mention' ? 'You were mentioned on' : 'You were assigned';
+        notify(`${what} ${latestInterruption.issueKey || 'an issue'} while focusing on ${latestInterruption.activeIssueKey || 'another issue'}. Logged as a possible interruption.`, {
+          tone: 'info',
+          title: 'Possible interruption',
+          duration: 7000,
+        });
+      }
+    }
+  }, [latestInterruption, notify]);
+
+  const handlePickReason = useCallback(
+    async (reason) => {
+      if (!reasonPrompt) return;
+      setReasonBusy(true);
+      try {
+        const res = await callResolver('setSwitchReason', { at: reasonPrompt.at, reason });
+        if (res && res.ok === false) {
+          notify(res.error || 'Could not save the reason for that switch.', { tone: 'warning' });
+        } else {
+          notify('Thanks. That reason is part of your weekly trend.', { tone: 'success', duration: 3000 });
+          loadTrend();
+        }
+      } catch (err) {
+        notify(extractErrorMessage(err, 'Could not save the reason for that switch.'), { tone: 'error' });
+      } finally {
+        setReasonBusy(false);
+        setReasonPrompt(null);
+      }
+    },
+    [reasonPrompt, notify, loadTrend],
+  );
+
+  const handleInterrupted = useCallback(async () => {
+    setInterruptBusy(true);
+    try {
+      await callResolver('logInterruption');
+      notify(`Logged an interruption${activeTimer ? ` during ${activeTimer.issueKey}` : ''}. Your timer keeps running.`, {
+        tone: 'info',
+        title: 'Interruption logged',
+        duration: 4000,
+      });
+      refreshDashboard({ silent: true });
+      loadTrend();
+    } catch (err) {
+      notify(extractErrorMessage(err, 'Could not log the interruption.'), { tone: 'error' });
+    } finally {
+      setInterruptBusy(false);
+    }
+  }, [activeTimer, notify, refreshDashboard, loadTrend]);
+
+  const handleSeedDemo = useCallback(async () => {
+    setTrendBusy(true);
+    try {
+      await callResolver('seedDemoData', { timeZone });
+      await loadTrend();
+      notify('Sample data loaded and labelled. Remove it any time from the trend card.', { tone: 'info', title: 'Sample data' });
+    } catch (err) {
+      notify(extractErrorMessage(err, 'Could not load sample data.'), { tone: 'error' });
+    } finally {
+      setTrendBusy(false);
+    }
+  }, [timeZone, loadTrend, notify]);
+
+  const handleClearDemo = useCallback(async () => {
+    setTrendBusy(true);
+    try {
+      await callResolver('clearDemoData');
+      await loadTrend();
+      if (sharing.share) loadTeam();
+      notify('Sample data removed.', { tone: 'success', duration: 3000 });
+    } catch (err) {
+      notify(extractErrorMessage(err, 'Could not remove sample data.'), { tone: 'error' });
+    } finally {
+      setTrendBusy(false);
+    }
+  }, [loadTrend, loadTeam, sharing.share, notify]);
+
+  const handleToggleSharing = useCallback(
+    async (share) => {
+      setSharing((prev) => ({ ...prev, busy: true }));
+      try {
+        const res = await callResolver('setSharing', { share });
+        if (res && res.ok === false) throw new Error(res.error || 'Could not update your sharing preference.');
+        setSharing({ share, busy: false });
+        if (share) {
+          loadTeam();
+          notify('You are sharing anonymous daily totals. Turn it off any time.', { tone: 'success', title: 'Team sharing on' });
+        } else {
+          setTeam({ data: null, loading: false });
+          notify('Sharing is off and your totals no longer count toward the team view.', { tone: 'info', title: 'Team sharing off' });
+        }
+      } catch (err) {
+        setSharing((prev) => ({ ...prev, busy: false }));
+        notify(extractErrorMessage(err, 'Could not update your sharing preference.'), { tone: 'error' });
+      }
+    },
+    [loadTeam, notify],
+  );
+
+  const handleDeleteData = useCallback(async () => {
+    setDeleting(true);
+    try {
+      const res = await callResolver('deleteMyData', { confirm: true });
+      if (res && res.ok === false) throw new Error(res.error || 'Could not delete your data.');
+      setSharing({ share: false, busy: false });
+      setTeam({ data: null, loading: false });
+      setReasonPrompt(null);
+      await Promise.all([refreshDashboard(), loadTrend()]);
+      notify('All of your ContextPulse data was deleted from Forge storage.', { tone: 'success', title: 'Data deleted' });
+    } catch (err) {
+      notify(extractErrorMessage(err, 'Could not delete your data.'), { tone: 'error' });
+    } finally {
+      setDeleting(false);
+    }
+  }, [loadTrend, notify, refreshDashboard]);
+
   /* ---------------------------------- Coach --------------------------------- */
   const handleOpenCoach = useCallback(
     async (prompt) => {
@@ -518,27 +731,71 @@ export default function FocusWorkspace({ context }) {
     [notify],
   );
 
+  const suggestion = useMemo(() => {
+    const ready = tasks.filter((task) => !task.isBlocked && (!activeTimer || task.key !== activeTimer.issueKey));
+    return ready[0] || null;
+  }, [tasks, activeTimer]);
+
+  const pendingCount = (dashboard?.sessions || []).filter((session) => (session.worklog?.status || 'pending') === 'pending').length;
+
+  const tabs = useMemo(
+    () => [
+      { id: 'today', label: 'Today' },
+      { id: 'sessions', label: 'Sessions', badge: pendingCount > 0 ? String(pendingCount) : '' },
+      { id: 'trends', label: 'Trends' },
+      { id: 'progress', label: 'Progress' },
+      { id: 'team', label: 'Team' },
+      { id: 'coach', label: 'Coach', badge: 'AI' },
+      { id: 'settings', label: 'Settings' },
+    ],
+    [pendingCount],
+  );
+
+  const closeTour = useCallback(() => {
+    ui.update({ onboarded: true });
+    setTourOpen(false);
+  }, [ui]);
+
+  const runGuidedTour = useCallback(() => {
+    ui.update({ onboarded: true });
+    setTourOpen(false);
+    setTab('today');
+    window.setTimeout(() => startTour(), 300);
+  }, [ui]);
+
+  const emptyStart = useCallback(() => {
+    setTab('today');
+    if (suggestion) handleFocus(suggestion);
+    else openCreateTask();
+  }, [suggestion, handleFocus, openCreateTask]);
+  const emptyStartLabel = suggestion ? `Start focus on ${suggestion.key}` : 'Create a task';
+
+  const showTour = tourOpen || (ui.ready && !ui.onboarded);
+
   return (
     <div className="ws-page">
-      <div className="ws-shell">
-        <header className="ws-header">
+      <header className="ws-topbar">
+        <div className="ws-topbar__inner">
           <div className="ws-brand">
             <span className="ws-brand__mark">
-              <Icon name="pulse" size={24} strokeWidth={2.1} />
+              <Logo size={36} />
             </span>
-            <div className="ws-brand__text">
-              <div className="ws-brand__row">
-                <h1 className="ws-title">Focus Workspace</h1>
-                <span className="ws-tagline">Build with context. Ship with confidence.</span>
-              </div>
-              <p className="ws-subtitle">
-                A context-aware focus timer, blocker radar and smart worklog companion that stays in sync across every
-                Jira issue.
-              </p>
-            </div>
+            <h1 className="ws-title">Focus Workspace</h1>
+          </div>
+          <div className="ws-chips">
+            {stats?.focusHealth ? <FocusHealthPill health={stats.focusHealth} /> : null}
+            {activeTimer ? (
+              <button type="button" className="ws-chip ws-chip--live" onClick={() => setTab('today')} title="Go to the running timer">
+                <span className={`kpi-dot kpi-dot--${activeTimer.status === 'running' ? 'running' : 'paused'}`} aria-hidden="true" />
+                {activeTimer.issueKey} {formatClock(liveElapsedMs)}
+              </button>
+            ) : null}
           </div>
           <div className="ws-header__actions">
-            {stats?.focusHealth ? <FocusHealthPill health={stats.focusHealth} /> : null}
+            <button type="button" className="cp-btn cp-btn--ghost" onClick={() => setTourOpen(true)}>
+              <Icon name="compass" size={15} />
+              How it works
+            </button>
             <button
               type="button"
               className="cp-btn cp-btn--secondary"
@@ -549,13 +806,16 @@ export default function FocusWorkspace({ context }) {
               {refreshingAll ? <Spinner size={14} /> : <Icon name="refresh" size={15} />}
               Refresh
             </button>
-            <button type="button" className="cp-btn cp-btn--primary" onClick={() => handleOpenCoach()}>
+            <button type="button" data-tour="coach" className="cp-btn cp-btn--secondary" onClick={() => handleOpenCoach()}>
               <Icon name="sparkle" size={15} />
-              Ask ContextPulse Coach
+              Ask Coach
             </button>
           </div>
-        </header>
+        </div>
+        <AppTabs tabs={tabs} active={tab} onChange={setTab} />
+      </header>
 
+      <div className="ws-shell">
         {dashboard?.warnings?.length ? (
           <div className="ws-warnings">
             {dashboard.warnings.map((warning, index) => (
@@ -576,12 +836,30 @@ export default function FocusWorkspace({ context }) {
             />
           </div>
         ) : (
-          <>
-            <KpiBar activeTimer={activeTimer} todayFocusLiveMs={todayFocusLiveMs} stats={stats} loading={loading} />
-            <div className="ws-grid">
-              <main className="ws-main">
+          <div role="tabpanel" id={`ws-panel-${tab}`} aria-labelledby={`ws-tab-${tab}`} className="ws-panel" key={tab}>
+            {tab === 'today' ? (
+              <>
+                <KpiBar
+                  activeTimer={activeTimer}
+                  todayFocusLiveMs={todayFocusLiveMs}
+                  stats={stats}
+                  loading={loading}
+                  busy={busy}
+                  goalMinutes={ui.goalMinutes}
+                  suggestion={suggestion}
+                  onStartSuggestion={handleFocus}
+                  onPause={handlePause}
+                  onResume={handleResume}
+                  onStop={handleStop}
+                  onInterrupted={handleInterrupted}
+                  interruptBusy={interruptBusy}
+                  onOpenIssue={handleOpenIssue}
+                  onOpenSettings={() => setTab('settings')}
+                />
                 <TaskQueue
-                  tasks={tasks}
+                  tasks={assignedTasks}
+                  starter={starter}
+                  onStartStarter={handleFocus}
                   loading={taskState.loading}
                   refreshing={taskState.refreshing}
                   error={taskState.error}
@@ -599,6 +877,8 @@ export default function FocusWorkspace({ context }) {
                   onCreateTask={openCreateTask}
                 />
                 <FocusBreakdownChart
+                  onStartFocus={emptyStart}
+                  startLabel={emptyStartLabel}
                   breakdown={stats?.breakdown || []}
                   totalMs={todayFocusLiveMs}
                   loading={loading}
@@ -606,40 +886,148 @@ export default function FocusWorkspace({ context }) {
                   activeKey={activeTimer?.issueKey || ''}
                   activeTodayMs={activeTodayMsLive}
                 />
-                <RecentSessions
-                  sessions={dashboard?.sessions || []}
-                  activeTimer={activeTimer}
-                  liveElapsedMs={liveElapsedMs}
-                  now={now}
-                  busy={busy}
-                  onStop={handleStop}
-                  onOpenIssue={handleOpenIssue}
-                  onLogWorklog={(session) => setDraftSession(session)}
-                  onDismissSession={handleDismissRow}
-                />
-              </main>
-              <aside className="ws-side" aria-label="Focus insights">
-                <FocusInsights
-                  stats={stats}
-                  recentSwitches={dashboard?.recentSwitches || []}
-                  now={now}
-                  loading={loading}
-                  coachNote={coachNote}
-                  onOpenCoach={handleOpenCoach}
-                />
-                {error && dashboard ? (
-                  <ErrorBanner
-                    title="Refresh failed"
-                    message={error}
-                    onRetry={() => refreshDashboard()}
-                    retryLabel="Retry"
+                <section className="cp-card co-strip" aria-label="ContextPulse Coach">
+                  <span className="td-ico td-ico--purple"><Icon name="sparkle" size={16} /></span>
+                  <div className="co-strip__text">
+                    <strong>Ask the Coach</strong>
+                    <span>What should I work on next? Am I blocked? Plan my day.</span>
+                  </div>
+                  <button type="button" className="cp-btn cp-btn--secondary" onClick={() => setTab('coach')}>
+                    Open Coach
+                  </button>
+                </section>
+              </>
+            ) : null}
+
+            {tab === 'sessions' ? (
+              <RecentSessions
+                onStartFocus={emptyStart}
+                startLabel={emptyStartLabel}
+                sessions={dashboard?.sessions || []}
+                activeTimer={activeTimer}
+                liveElapsedMs={liveElapsedMs}
+                now={now}
+                busy={busy}
+                onStop={handleStop}
+                onOpenIssue={handleOpenIssue}
+                onLogWorklog={(session) => setDraftSession(session)}
+                onDismissSession={handleDismissRow}
+              />
+            ) : null}
+
+            {tab === 'trends' ? (
+              <div className="ws-grid">
+                <main className="ws-main">
+                  <FocusTrend
+                    onStartFocus={emptyStart}
+                    startLabel={emptyStartLabel}
+                    trend={trend.data}
+                    loading={trend.loading}
+                    error={trend.error}
+                    busy={trendBusy}
+                    onSeed={handleSeedDemo}
+                    onClear={handleClearDemo}
+                    onRetry={loadTrend}
                   />
-                ) : null}
-              </aside>
-            </div>
-          </>
+                </main>
+                <aside className="ws-side" aria-label="Focus insights">
+                  <FocusInsights
+                    stats={stats}
+                    recentSwitches={dashboard?.recentSwitches || []}
+                    now={now}
+                    loading={loading}
+                    coachNote={coachNote}
+                    onOpenCoach={handleOpenCoach}
+                    chips={TREND_PROMPT_CHIPS}
+                  />
+                </aside>
+              </div>
+            ) : null}
+
+            {tab === 'progress' ? (
+              <Progress
+                progress={progress.data}
+                loading={progress.loading}
+                error={progress.error}
+                onRetry={loadTrend}
+                onStartFocus={emptyStart}
+                onSeed={handleSeedDemo}
+                seedBusy={trendBusy}
+                todayFocusMs={todayFocusLiveMs}
+              />
+            ) : null}
+
+            {tab === 'team' ? (
+              sharing.share ? (
+                <TeamFocus summary={team.data} loading={team.loading} />
+              ) : (
+                <div className="cp-card ws-team-off">
+                  <EmptyState
+                    art="team"
+                    title="Team focus is off"
+                    action={
+                      <button type="button" className="cp-btn cp-btn--primary" onClick={() => setTab('settings')}>
+                        Turn on in Settings
+                      </button>
+                    }
+                  >
+                    Team focus shows anonymous totals from people who opt in. Nothing is shared until you turn it on in
+                    Settings.
+                  </EmptyState>
+                </div>
+              )
+            ) : null}
+
+            {tab === 'coach' ? <CoachPage onOpenCoach={handleOpenCoach} coachNote={coachNote} /> : null}
+
+            {tab === 'settings' ? (
+              <div className="ws-settings">
+                <section className="cp-card ws-goalcard">
+                  <h2 className="ws-h2">Daily focus goal</h2>
+                  <p className="ws-muted">The ring on Today fills toward this goal. Pick a target that fits your day.</p>
+                  <div className="ws-goalopts" role="radiogroup" aria-label="Daily focus goal">
+                    {[30, 60, 90, 120, 180].map((minutes) => (
+                      <button
+                        key={minutes}
+                        type="button"
+                        role="radio"
+                        aria-checked={ui.goalMinutes === minutes}
+                        className={`ws-goalopt ${ui.goalMinutes === minutes ? 'is-active' : ''}`}
+                        onClick={() => ui.update({ goalMinutes: minutes })}
+                      >
+                        {minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="ws-goalfoot">
+                    <div>
+                      <h3 className="ws-h3">New here, or need a refresher?</h3>
+                      <p className="ws-muted">A short welcome plus a guided walk through the screen.</p>
+                    </div>
+                    <button type="button" className="cp-btn cp-btn--secondary" onClick={() => setTourOpen(true)}>
+                      <Icon name="compass" size={15} />
+                      Replay the tour
+                    </button>
+                  </div>
+                </section>
+                <PrivacyCard
+                  sharing={sharing.share}
+                  sharingBusy={sharing.busy}
+                  onToggleSharing={handleToggleSharing}
+                  onDelete={handleDeleteData}
+                  deleting={deleting}
+                />
+              </div>
+            ) : null}
+
+            {error && dashboard ? (
+              <ErrorBanner title="Refresh failed" message={error} onRetry={() => refreshDashboard()} retryLabel="Retry" />
+            ) : null}
+          </div>
         )}
       </div>
+
+      {showTour ? <Onboarding onTour={runGuidedTour} onSkip={closeTour} /> : null}
 
       <FloatingTimer
         activeTimer={activeTimer}
@@ -689,6 +1077,13 @@ export default function FocusWorkspace({ context }) {
           onPickSuggestion={handlePickSuggestion}
         />
       ) : null}
+
+      <SwitchReasonPrompt
+        prompt={reasonPrompt}
+        busy={reasonBusy}
+        onPick={handlePickReason}
+        onDismiss={() => setReasonPrompt(null)}
+      />
 
       <Toasts toasts={toasts} onDismiss={dismiss} />
     </div>

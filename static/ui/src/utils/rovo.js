@@ -13,6 +13,13 @@ export const COACH_PROMPT_CHIPS = [
   'Create a task to update the onboarding docs',
 ];
 
+export const TREND_PROMPT_CHIPS = [
+  'How did my focus change this week?',
+  'Why do I switch tasks most often?',
+  'Which day was my best focus day?',
+  'What should I change next week?',
+];
+
 /**
  * Opens the Rovo chat sidebar with the ContextPulse Coach Forge agent
  * pre-loaded with an optional prompt (Forge bridge `rovo.open`).

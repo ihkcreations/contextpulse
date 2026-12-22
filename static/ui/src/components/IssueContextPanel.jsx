@@ -12,8 +12,10 @@ import {
   statusLozengeTone,
   truncate,
 } from '../utils/format';
+import { openExternalLink } from '../utils/navigation';
 import { openContextPulseCoach } from '../utils/rovo';
 import Icon from './Icons';
+import Logo from './Logo';
 import Toasts from './Toasts';
 import WorklogDraftForm from './WorklogDraftForm';
 import { ErrorBanner, FocusHealthPill, IssueKey, Lozenge, Skeleton, Spinner } from './ui';
@@ -270,7 +272,7 @@ export default function IssueContextPanel({ context }) {
           <div className="ic-head">
             <span className="ic-brand">
               <span className="ic-brand__mark">
-                <Icon name="pulse" size={14} strokeWidth={2.2} />
+                <Logo size={20} />
               </span>
               <span className="ic-brand__name">ContextPulse</span>
             </span>
@@ -361,7 +363,7 @@ export default function IssueContextPanel({ context }) {
         <header className="ic-head">
           <span className="ic-brand">
             <span className="ic-brand__mark">
-              <Icon name="pulse" size={14} strokeWidth={2.2} />
+              <Logo size={20} />
             </span>
             <span className="ic-brand__name">ContextPulse</span>
           </span>
@@ -409,6 +411,29 @@ export default function IssueContextPanel({ context }) {
                 </span>
               </div>
               <p className="ic-comment__body">&ldquo;{truncate(issue.latestComment.body, 180)}&rdquo;</p>
+            </div>
+          ) : null}
+
+          {(issue.linkedPages?.length || issue.externalLinks?.length) ? (
+            <div className="ic-links">
+              <div className="ic-comment__head">
+                <Icon name="external" size={12} />
+                <span>
+                  {issue.linkedPages?.length
+                    ? `Linked Confluence ${issue.linkedPages.length === 1 ? 'page' : 'pages'}`
+                    : 'Linked resources'}
+                </span>
+              </div>
+              <ul>
+                {[...(issue.linkedPages || []), ...(issue.externalLinks || [])].slice(0, 5).map((link) => (
+                  <li key={link.id || link.url}>
+                    <button type="button" className="ic-links__item" onClick={() => openExternalLink(link.url)} title={link.url}>
+                      <span>{truncate(link.title || link.url, 64)}</span>
+                      <Icon name="external" size={11} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
             </div>
           ) : null}
         </div>

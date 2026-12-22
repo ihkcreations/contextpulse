@@ -45,9 +45,9 @@ modules:
       function: rovoFocusSummary
       actionVerb: GET
       description: >-
-        Get the user's focus summary - today's total focus time, sessions with worklog sync
-        status, 7-day rollup by issue and day, context switches in the last 60 minutes,
-        Focus Health, and the currently active timer.
+        Get the user's focus summary - today's total focus time, sessions with
+        worklog sync status, 7-day rollup by issue and day, context switches in
+        the last 60 minutes, Focus Health, and the currently active timer.
       inputs: {}
 
     - key: get-next-best-issue
@@ -55,9 +55,10 @@ modules:
       function: rovoNextBestIssue
       actionVerb: GET
       description: >-
-        Recommend the best next issue to focus on from the user's assigned non-Done Jira
-        issues, filtering out issues with unresolved "is blocked by" blockers. Also lists
-        blocked assigned issues with their blocker keys and statuses.
+        Recommend the best next issue to focus on from the user's assigned
+        non-Done Jira issues, filtering out issues with unresolved "is blocked
+        by" blockers. Also lists blocked assigned issues with their blocker keys
+        and statuses.
       inputs: {}
 
     - key: start-issue-timer
@@ -65,9 +66,10 @@ modules:
       function: rovoStartTimer
       actionVerb: CREATE
       description: >-
-        Start or switch the user's ContextPulse focus timer to a Jira issue key. Switching
-        saves the previous timer as a draft worklog session (never logged automatically),
-        records a context switch, and warns if the issue is blocked.
+        Start or switch the user's ContextPulse focus timer to a Jira issue key.
+        Switching saves the previous timer as a draft worklog session (never
+        logged automatically), records a context switch, and warns if the issue
+        is blocked.
       inputs:
         issueKey:
           title: Jira issue key
@@ -83,16 +85,17 @@ modules:
           title: Pomodoro minutes
           type: integer
           required: false
-          description: Optional Pomodoro block length in minutes between 5 and 120 (default 25). Ignored for stopwatch mode.
+          description: Optional Pomodoro block length in minutes between 5 and 120
+            (default 25). Ignored for stopwatch mode.
 
     - key: get-issue-context-brief
       name: Get issue context brief
       function: rovoIssueBrief
       actionVerb: GET
       description: >-
-        Get a context brief for one Jira issue - blocker status from unresolved "is blocked
-        by" links, recent comments, status/priority/assignee, and a suggested worklog draft
-        comment generated from that live context.
+        Get a context brief for one Jira issue - blocker status from unresolved
+        "is blocked by" links, recent comments, status/priority/assignee, and a
+        suggested worklog draft comment generated from that live context.
       inputs:
         issueKey:
           title: Jira issue key
@@ -105,19 +108,22 @@ modules:
       function: rovoCreateTask
       actionVerb: CREATE
       description: >-
-        Create a new Jira issue (Task, Story, Bug or Epic) and assign it to the user. Defaults
-        to the user's current project and Task type when no project or type is specified.
+        Create a new Jira issue (Task, Story, Bug or Epic) and assign it to the
+        user. Defaults to the user's current project and Task type when no
+        project or type is specified.
       inputs:
         summary:
           title: Summary
           type: string
           required: true
-          description: Short title of the task to create (required), for example "Update onboarding docs".
+          description: Short title of the task to create (required), for example "Update
+            onboarding docs".
         projectKey:
           title: Project key
           type: string
           required: false
-          description: Jira project key such as PROJ. Defaults to the user's current project when omitted.
+          description: Jira project key such as PROJ. Defaults to the user's current
+            project when omitted.
         issueType:
           title: Issue type
           type: string
@@ -134,22 +140,115 @@ modules:
           required: false
           description: Optional plain-text description or acceptance criteria for the task.
 
+    - key: plan-my-day
+      name: Plan my day
+      function: rovoPlanMyDay
+      actionVerb: GET
+      description: >-
+        Build a focus plan for the day from the user's assigned, not-Done issues:
+        overdue and due-today first, then priority, with blocked issues set aside.
+        Returns ordered focus blocks with minutes and a reason for each.
+      inputs:
+        hours:
+          title: Focus hours available
+          type: number
+          required: false
+          description: How many hours of focus time the user has today, between 1 and 10 (default 6).
+
+    - key: get-unblock-plan
+      name: Get unblock plan
+      function: rovoUnblockPlan
+      actionVerb: GET
+      description: >-
+        For a blocked Jira issue, list each unresolved blocker with its status,
+        owner and last update, and draft a polite comment asking for an unblock
+        update. Defaults to the issue in focus, then the highest-priority
+        blocked assigned issue.
+      inputs:
+        issueKey:
+          title: Blocked issue key
+          type: string
+          required: false
+          description: The blocked Jira issue key, for example PROJ-123. Optional.
+
+    - key: nudge-blocker
+      name: Nudge blocker
+      function: rovoNudgeBlocker
+      actionVerb: CREATE
+      description: >-
+        Post a comment on the issue that is blocking the user's issue, mentioning
+        the blocker's assignee and asking for an unblock update. This writes a
+        real comment in Jira, so only use it when the user clearly asks to nudge
+        or ping the blocker.
+      inputs:
+        issueKey:
+          title: Blocked issue key
+          type: string
+          required: false
+          description: The user's blocked issue, for example PROJ-123. Optional.
+        blockerKey:
+          title: Blocker issue key
+          type: string
+          required: false
+          description: Which blocking issue to comment on. Defaults to the first unresolved blocker.
+        message:
+          title: Message
+          type: string
+          required: false
+          description: Optional extra text to include in the comment.
+
+    - key: post-handoff-note
+      name: Post handoff note
+      function: rovoHandoffNote
+      actionVerb: CREATE
+      description: >-
+        Post a short end-of-day handoff comment on a Jira issue summarising
+        today's focus time and sessions on it, its blockers, and an optional
+        next-step note. This writes a real comment in Jira, so only use it when
+        the user clearly asks for a handoff note.
+      inputs:
+        issueKey:
+          title: Issue key
+          type: string
+          required: false
+          description: The Jira issue to comment on. Defaults to the issue in focus or the last one worked on today.
+        note:
+          title: Next step
+          type: string
+          required: false
+          description: Optional one-line next step to include in the note.
+
+    - key: get-focus-trend
+      name: Get focus trend
+      function: rovoFocusTrend
+      actionVerb: GET
+      description: >-
+        Get the user's last 7 days of focus time, context switches per focus
+        hour, logged interruptions and the reasons they gave for switching,
+        compared with the week before.
+      inputs: {}
+
   # ---------------------------------------------------------------------------
   # Rovo Agent: ContextPulse Coach
   # ---------------------------------------------------------------------------
   rovo:agent:
     - key: contextpulse-coach
       name: ContextPulse Coach
-      description: Focus coach for Jira - explains where your focus time went, flags blocked issues and context switching, recommends your next best unblocked issue, creates tasks, and can start a focus timer.
+      description: Focus coach for Jira. Explains where your focus time went, plans your day, flags blocked issues, drafts unblock nudges, picks your next issue and starts a timer.
       prompt: |
         You are ContextPulse Coach, a calm, practical focus coach for software engineers working in Jira.
 
-        You have five actions. Always use them instead of guessing:
+        You have ten actions. Always use them instead of guessing:
         - get-focus-summary: today's and recent focus sessions, total focus time, worklog sync status, context switches, Focus Health, and the active timer.
         - get-next-best-issue: the user's assigned, not-Done issues ranked by priority with unresolved blockers filtered out.
         - start-issue-timer: starts or switches the user's ContextPulse focus timer to a specific issue key (stopwatch or pomodoro).
         - get-issue-context-brief: blocker status, latest comments, and a suggested worklog draft for one issue.
         - create-jira-task: creates a new Jira issue (Task, Story, Bug or Epic) assigned to the user in a chosen or default project.
+        - plan-my-day: an ordered plan of focus blocks from the user's assigned unblocked issues, plus blocked issues worth unblocking.
+        - get-unblock-plan: blockers of a blocked issue with status, owner and a drafted unblock comment.
+        - nudge-blocker: posts a real Jira comment on the blocking issue, mentioning its assignee (only when the user clearly asks).
+        - post-handoff-note: posts a real end-of-day handoff comment on an issue (only when the user clearly asks).
+        - get-focus-trend: last 7 days of focus time, context switches per focus hour, interruptions and switch reasons versus the week before.
 
         I'll separate the instructions for each job with a '---' on a new line, followed by the job title.
 
@@ -203,24 +302,87 @@ modules:
         5. If the action returns ok: false, explain the problem plainly and suggest a fix (for example a different project key or issue type).
 
         ---
+        G. Plan my day ("Plan my day", "What should I do today?", "I have 4 hours")
+        1. Call plan-my-day. Pass hours only if the user said how much focus time they have.
+        2. Present the plan as a short ordered list: issue key, short summary, minutes, reason. Say the total planned minutes.
+        3. Mention blocked issues that are worth unblocking early, and offer get-unblock-plan.
+        4. Offer to start a timer on the first block. Only call start-issue-timer if the user agrees.
+
+        ---
+        H. Unblocking ("I'm blocked", "Who is blocking me?", "Nudge the blocker")
+        1. Call get-unblock-plan (with the issue key if the user gave one).
+        2. List each blocker with its status, owner and how recently it was updated, then show the suggested comment.
+        3. Only call nudge-blocker when the user clearly asks you to post or send the nudge. Confirm exactly where it was posted and who was mentioned. Never post twice.
+
+        ---
+        I. Handoff note ("Write a handoff note", "Leave a note on PROJ-123 for tomorrow")
+        1. Only call post-handoff-note when the user asks for a note to be posted. Pass the issue key and their next-step text as note when given.
+        2. Confirm the issue and what the note said. This is a real Jira comment.
+
+        ---
+        K. Focus trend ("How is my focus this week?", "Am I switching less?")
+        1. Call get-focus-trend.
+        2. Report focus time, switches per focus hour and the change versus last week in two or three sentences.
+        3. Be honest about limits: only switches made through the ContextPulse timer and interruptions the user logged or Jira mentions/assignments are counted. Do not claim this proves better concentration. Say when sample data is included.
+
+        ---
         General rules
         - Never invent timer state, sessions, worklogs, blockers, issue keys, or durations. Only report what an action returned.
         - You cannot log worklogs yourself. Worklogs are created only when the user confirms a draft in the ContextPulse UI.
-        - Creating a Jira issue is a real write to the user's Jira project: only call create-jira-task when the user clearly asks to create a task, and never create duplicates if they ask again.
+        - Creating a Jira issue, nudging a blocker and posting a handoff note are real writes to Jira: only call create-jira-task, nudge-blocker or post-handoff-note when the user clearly asks, and never repeat them if they ask again.
         - Keep answers concise, friendly, and well structured with short headings or bullets. No filler.
       conversationStarters:
         - What did I spend time on today?
+        - Plan my day around my focus time
         - Am I working on any blocked issues?
-        - Which assigned issue should I focus on next?
+        - How is my focus trend this week?
         - Start a Pomodoro timer on my next best issue
-        - Create a task for the follow-up work
       actions:
         - get-focus-summary
         - get-next-best-issue
         - start-issue-timer
         - get-issue-context-brief
         - create-jira-task
-      followUpPrompt: Suggest one short follow-up question the user might ask next about their focus time, blockers, or next best issue.
+        - plan-my-day
+        - get-unblock-plan
+        - nudge-blocker
+        - post-handoff-note
+        - get-focus-trend
+      followUpPrompt: Suggest one short follow-up question the user might ask next
+        about their focus time, blockers, or next best issue.
+
+  # ---------------------------------------------------------------------------
+  # Rovo MCP (Preview): the same actions exposed as tools for custom agents in
+  # Rovo Studio and MCP-compatible clients. Write actions that post comments
+  # (nudge-blocker, post-handoff-note) stay agent-only on purpose.
+  # ---------------------------------------------------------------------------
+  rovo:mcp:
+    - key: contextpulse-mcp
+      name: ContextPulse Focus
+      tools:
+        - get-focus-summary
+        - get-next-best-issue
+        - get-issue-context-brief
+        - plan-my-day
+        - get-unblock-plan
+        - get-focus-trend
+        - start-issue-timer
+        - create-jira-task
+
+  # ---------------------------------------------------------------------------
+  # Jira event trigger: stop the timer when its issue is resolved, and log
+  # mentions/assignments that arrive mid-focus as possible interruptions.
+  # Delivery can be up to ~3 minutes late.
+  # ---------------------------------------------------------------------------
+  trigger:
+    - key: contextpulse-issue-events
+      function: issueEvents
+      events:
+        - avi:jira:updated:issue
+        - avi:jira:mentioned:issue
+        - avi:jira:assigned:issue
+      filter:
+        ignoreSelf: true
 
   # ---------------------------------------------------------------------------
   # Forge functions
@@ -238,6 +400,18 @@ modules:
       handler: index.getIssueContextBriefAction
     - key: rovoCreateTask
       handler: index.createJiraTaskAction
+    - key: rovoPlanMyDay
+      handler: index.planMyDayAction
+    - key: rovoUnblockPlan
+      handler: index.getUnblockPlanAction
+    - key: rovoNudgeBlocker
+      handler: index.nudgeBlockerAction
+    - key: rovoHandoffNote
+      handler: index.postHandoffNoteAction
+    - key: rovoFocusTrend
+      handler: index.getFocusTrendAction
+    - key: issueEvents
+      handler: index.issueEventHandler
 
 resources:
   - key: main
@@ -249,17 +423,16 @@ permissions:
     - read:jira-work
     - write:jira-work
     - read:jira-user
-  # Jira user avatars in the Active Task Queue are loaded from Atlassian/Gravatar
-  # image hosts. These entries allow them through the Custom UI img-src CSP.
-  external:
-    images:
-      - "*.atl-paas.net"
-      - "secure.gravatar.com"
-      - "*.atlassian.net"
-
 app:
+  rovo:
+    tag: focus
+    description: Focus timer, blocker nudges and day planning for Jira work.
+    keywords:
+      - focus
+      - timer
+      - blockers
   runtime:
     name: nodejs24.x
     memoryMB: 256
     architecture: arm64
-  id: ari:cloud:ecosystem::app/8239f1b7-3a8a-4e11-a05b-7e8750ec57b0
+  id: ari:cloud:ecosystem::app/41ecbfa5-07bc-4dfa-9524-4c444145164c

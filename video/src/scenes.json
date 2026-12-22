@@ -1,0 +1,78 @@
+{
+  "fps": 30,
+  "total": 5730,
+  "scenes": [
+    {
+      "id": "hook",
+      "title": "Hook",
+      "n": 1,
+      "seconds": 47.03,
+      "frames": 1417,
+      "audio": "audio/scene_1.wav",
+      "clip": null
+    },
+    {
+      "id": "intro",
+      "title": "What it is",
+      "n": 2,
+      "seconds": 18.92,
+      "frames": 574,
+      "audio": "audio/scene_2.wav",
+      "clip": null
+    },
+    {
+      "id": "blocker",
+      "title": "Blocker warning",
+      "n": 3,
+      "seconds": 23.58,
+      "frames": 714,
+      "audio": "audio/scene_3.wav",
+      "clip": null
+    },
+    {
+      "id": "switch",
+      "title": "Context switch",
+      "n": 4,
+      "seconds": 25.22,
+      "frames": 763,
+      "audio": "audio/scene_4.wav",
+      "clip": null
+    },
+    {
+      "id": "log",
+      "title": "Stop and log",
+      "n": 5,
+      "seconds": 17.3,
+      "frames": 525,
+      "audio": "audio/scene_5.wav",
+      "clip": null
+    },
+    {
+      "id": "progress",
+      "title": "Progress and Trends",
+      "n": 6,
+      "seconds": 21.38,
+      "frames": 648,
+      "audio": "audio/scene_6.wav",
+      "clip": null
+    },
+    {
+      "id": "coach",
+      "title": "Rovo Coach",
+      "n": 7,
+      "seconds": 23.51,
+      "frames": 712,
+      "audio": "audio/scene_7.wav",
+      "clip": null
+    },
+    {
+      "id": "outro",
+      "title": "Close",
+      "n": 8,
+      "seconds": 12.35,
+      "frames": 377,
+      "audio": "audio/scene_8.wav",
+      "clip": null
+    }
+  ]
+}

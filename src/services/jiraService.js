@@ -161,14 +161,15 @@ function describeJiraFailure(status, detail) {
 }
 
 async function requestJiraJson(routePath, options = {}) {
-  const { method = 'GET', body } = options;
+  const { method = 'GET', body, asApp = false } = options;
   const headers = { Accept: 'application/json' };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
   let response;
   try {
-    response = await api.asUser().requestJira(routePath, {
+    const client = asApp ? api.asApp() : api.asUser();
+    response = await client.requestJira(routePath, {
       method,
       headers,
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -523,10 +524,11 @@ export function sortTasksForFocus(tasks) {
  * requested newest-first via `orderBy=-created`. Failures are swallowed so a
  * comment permission problem never blocks the timer or worklog workflow.
  */
-export async function fetchLatestComments(issueKey, maxResults = 5) {
+export async function fetchLatestComments(issueKey, maxResults = 5, { asApp = false } = {}) {
   try {
     const response = await requestJiraJson(
       route`/rest/api/3/issue/${issueKey}/comment?orderBy=-created&maxResults=${maxResults}`,
+      { asApp },
     );
     if (!response.ok) {
       return [];
@@ -554,7 +556,7 @@ export async function fetchLatestComments(issueKey, maxResults = 5) {
  * comments and a freshly generated worklog draft. Pass `includeComments: false`
  * when only fields + blockers are needed (saves one Jira REST call).
  */
-export async function fetchIssueDetail(issueKey, { includeComments = true } = {}) {
+export async function fetchIssueDetail(issueKey, { includeComments = true, includeLinks, asApp = false } = {}) {
   const key = normalizeIssueKey(issueKey);
   if (!key) {
     throw new JiraApiError(
@@ -562,15 +564,23 @@ export async function fetchIssueDetail(issueKey, { includeComments = true } = {}
       400,
     );
   }
-  const response = await requestJiraJson(route`/rest/api/3/issue/${key}?fields=${DETAIL_FIELDS.join(',')}`);
+  const response = await requestJiraJson(route`/rest/api/3/issue/${key}?fields=${DETAIL_FIELDS.join(',')}`, { asApp });
   if (!response.ok) {
     const detail = await readJiraErrorDetail(response);
     throw new JiraApiError(describeJiraFailure(response.status, detail), response.status, detail);
   }
   const issue = await response.json();
   const context = mapBaseIssue(issue);
+  const wantLinks = includeLinks === undefined ? includeComments : Boolean(includeLinks);
+  context.linkedPages = [];
+  context.externalLinks = [];
+  if (wantLinks) {
+    const links = await fetchRemoteLinks(key, { asApp });
+    context.linkedPages = links.confluencePages;
+    context.externalLinks = links.otherLinks;
+  }
   if (includeComments) {
-    const comments = await fetchLatestComments(key, 5);
+    const comments = await fetchLatestComments(key, 5, { asApp });
     context.latestComment = comments[0] || null;
     context.recentComments = comments;
     context.worklogDraft = generateWorklogDraft(context);
@@ -580,6 +590,103 @@ export async function fetchIssueDetail(issueKey, { includeComments = true } = {}
     context.worklogDraft = '';
   }
   return context;
+}
+
+/**
+ * Remote links on an issue (Confluence pages, design docs, pull requests...).
+ * Confluence links are separated so the context brief can say "2 linked pages".
+ * Failures return empty lists - links are context, never required.
+ */
+export async function fetchRemoteLinks(issueKey, { asApp = false } = {}) {
+  const empty = { confluencePages: [], otherLinks: [] };
+  try {
+    const response = await requestJiraJson(route`/rest/api/3/issue/${issueKey}/remotelink`, { asApp });
+    if (!response.ok) {
+      return empty;
+    }
+    const data = await response.json();
+    const links = Array.isArray(data) ? data : [];
+    const confluencePages = [];
+    const otherLinks = [];
+    for (const link of links) {
+      const url = String(link?.object?.url || '');
+      const title = truncateText(link?.object?.title || url, 120);
+      if (!url) continue;
+      const appType = String(link?.application?.type || '').toLowerCase();
+      const appName = String(link?.application?.name || '').toLowerCase();
+      const isConfluence =
+        appType.includes('confluence') || appName.includes('confluence') || /\/wiki\/(spaces|pages|x)\//.test(url);
+      const entry = { id: String(link?.id ?? ''), title, url, application: link?.application?.name || '' };
+      (isConfluence ? confluencePages : otherLinks).push(entry);
+    }
+    return { confluencePages: confluencePages.slice(0, 5), otherLinks: otherLinks.slice(0, 5) };
+  } catch (error) {
+    console.warn(`[ContextPulse] Could not load links for ${issueKey}: ${error?.message || error}`);
+    return empty;
+  }
+}
+
+/**
+ * Issues the user can see that are not Done, newest first. Used on first run so
+ * a brand-new site (nothing assigned yet) can still start a focus session in
+ * seconds. These are NOT assigned to the user and are labelled that way.
+ */
+export async function fetchStarterIssues(limit = 8) {
+  const jql = 'statusCategory != Done ORDER BY updated DESC';
+  const response = await requestJiraJson(route`/rest/api/3/search/jql`, {
+    method: 'POST',
+    body: { jql, fields: TASK_FIELDS, maxResults: Math.min(20, Math.max(1, limit)) },
+  });
+  if (!response.ok) {
+    const detail = await readJiraErrorDetail(response);
+    throw new JiraApiError(describeJiraFailure(response.status, detail), response.status, detail);
+  }
+  const data = await response.json();
+  const tasks = (Array.isArray(data?.issues) ? data.issues : []).map(mapBaseIssue);
+  return { jql, tasks: sortTasksForFocus(tasks).slice(0, limit) };
+}
+
+/**
+ * Builds an ADF comment from plain-text parts. A part is either a string or
+ * `{ mention: { accountId, text } }` so a teammate can be @mentioned for real.
+ */
+export function buildAdfComment(parts) {
+  const content = [];
+  for (const part of Array.isArray(parts) ? parts : [parts]) {
+    if (part && typeof part === 'object' && part.mention?.accountId) {
+      content.push({
+        type: 'mention',
+        attrs: { id: String(part.mention.accountId), text: `@${truncateText(part.mention.text || 'teammate', 60)}` },
+      });
+      continue;
+    }
+    const text = String(part == null ? '' : part);
+    if (text) {
+      content.push({ type: 'text', text: text.slice(0, MAX_COMMENT_LENGTH) });
+    }
+  }
+  if (content.length === 0) {
+    content.push({ type: 'text', text: '-' });
+  }
+  return { type: 'doc', version: 1, content: [{ type: 'paragraph', content }] };
+}
+
+/** Posts a comment (as the user) and returns its id. Throws JiraApiError on failure. */
+export async function addIssueComment(issueKey, parts) {
+  const key = normalizeIssueKey(issueKey);
+  if (!key) {
+    throw new JiraApiError('Cannot comment because the issue key is invalid.', 400);
+  }
+  const response = await requestJiraJson(route`/rest/api/3/issue/${key}/comment`, {
+    method: 'POST',
+    body: { body: buildAdfComment(parts) },
+  });
+  if (!response.ok) {
+    const detail = await readJiraErrorDetail(response);
+    throw new JiraApiError(describeJiraFailure(response.status, detail), response.status, detail);
+  }
+  const data = await response.json();
+  return { id: String(data?.id || ''), issueKey: key };
 }
 
 /**

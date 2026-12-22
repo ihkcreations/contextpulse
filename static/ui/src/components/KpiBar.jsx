@@ -1,54 +1,88 @@
 import React from 'react';
 import Icon from './Icons';
-import { FocusHealthPill, Skeleton } from './ui';
-import { formatClock, formatDuration, healthTone } from '../utils/format';
+import { FocusHealthPill, IssueKey, Skeleton, Spinner } from './ui';
+import { formatClock, formatDuration, formatTimeOfDay, truncate } from '../utils/format';
 
 function healthSummary(health) {
   const count = Number(health?.count) || 0;
   if (count === 0) return 'No switches in the last hour';
-  if (count === 1) return '1 switch — focus is holding';
-  return `${count} switches — ${String(health?.label || 'Fragmented').toLowerCase()} focus`;
+  if (count === 1) return '1 switch, focus is holding';
+  return `${count} switches, ${String(health?.label || 'Fragmented').toLowerCase()} focus`;
 }
 
-function KpiSkeleton() {
+function Skeletons() {
   return (
-    <section className="ws-kpis" aria-label="Focus key metrics">
-      {[0, 1, 2, 3].map((index) => (
-        <div key={index} className="kpi-card" aria-hidden="true">
-          <span className="kpi-card__icon kpi-card__icon--skeleton">
-            <Skeleton width={20} height={20} radius={6} />
-          </span>
-          <div className="kpi-card__body">
-            <Skeleton width={92} height={11} />
-            <Skeleton width="55%" height={24} style={{ marginTop: 12 }} />
-            <Skeleton width="82%" height={11} style={{ marginTop: 10 }} />
-          </div>
-        </div>
-      ))}
+    <section className="td" aria-label="Focus key metrics">
+      <div className="td-top">
+        <div className="td-card" aria-hidden="true"><Skeleton width={90} height={12} /><Skeleton width="40%" height={44} style={{ marginTop: 24 }} /></div>
+        <div className="td-card" aria-hidden="true"><Skeleton width={90} height={12} /><Skeleton width={120} height={120} radius={60} style={{ margin: '16px auto 0' }} /></div>
+      </div>
+      <div className="td-stats">
+        {[0, 1, 2].map((i) => (
+          <div key={i} className="td-card td-stat" aria-hidden="true"><Skeleton width={110} height={12} /><Skeleton width={60} height={28} style={{ marginTop: 14 }} /></div>
+        ))}
+      </div>
     </section>
   );
 }
 
+function GoalRing({ value, goalMs }) {
+  const radius = 54;
+  const circumference = 2 * Math.PI * radius;
+  const ratio = goalMs > 0 ? Math.min(1, value / goalMs) : 0;
+  const minutes = Math.floor(value / 60000);
+  const goalMinutes = Math.round(goalMs / 60000);
+  return (
+    <div className="td-ring" role="img" aria-label={`${minutes} of ${goalMinutes} minutes of today's focus goal`}>
+      <svg viewBox="0 0 128 128" width="136" height="136" aria-hidden="true">
+        <circle cx="64" cy="64" r={radius} className="td-ring__track" />
+        {ratio > 0 ? (
+          <circle
+            cx="64"
+            cy="64"
+            r={radius}
+            className="td-ring__fill"
+            strokeDasharray={circumference}
+            strokeDashoffset={circumference * (1 - ratio)}
+            transform="rotate(-90 64 64)"
+          />
+        ) : null}
+      </svg>
+      <div className="td-ring__label">
+        <strong>{minutes}</strong>
+        <span>of {goalMinutes} min</span>
+      </div>
+    </div>
+  );
+}
+
 /**
- * KPI bar - four normalized cards sharing the exact same layout:
- *   [colored icon tile]  UPPERCASE LABEL
- *                        Big value
- *                        One short helper line
- *
- * Colour is used only in the icon tile (and the blocked card's alert state),
- * so the row reads calmly and consistently while still signalling state.
+ * Today header block. Two equal-height cards on top (Now, Daily goal) and three
+ * equal stat cards below. Every card is filled: nothing is left as dead space.
  */
-export default function KpiBar({ activeTimer, todayFocusLiveMs, stats, loading }) {
-  if (loading && !stats) {
-    return <KpiSkeleton />;
-  }
+export default function KpiBar({
+  activeTimer,
+  todayFocusLiveMs,
+  stats,
+  loading,
+  busy = '',
+  goalMinutes = 90,
+  suggestion = null,
+  onStartSuggestion,
+  onPause,
+  onResume,
+  onStop,
+  onInterrupted,
+  interruptBusy = false,
+  onOpenIssue,
+  onOpenSettings,
+}) {
+  if (loading && !stats) return <Skeletons />;
 
-  const safeStats = stats || {};
-  const health = safeStats.focusHealth || { level: 'steady', label: 'Steady', count: 0, message: '' };
-  const tone = healthTone(health.level);
-  const switchCount = Number(safeStats.contextSwitchesLastHour) || 0;
+  const safe = stats || {};
+  const health = safe.focusHealth || { level: 'steady', label: 'Steady', count: 0, message: '' };
+  const switchCount = Number(safe.contextSwitchesLastHour) || 0;
 
-  /* ------------------------------- Active timer ------------------------------ */
   const timerState = !activeTimer
     ? 'idle'
     : activeTimer.pomodoroComplete
@@ -56,105 +90,187 @@ export default function KpiBar({ activeTimer, todayFocusLiveMs, stats, loading }
       : activeTimer.status === 'running'
         ? 'running'
         : 'paused';
+  const stateLabel = { idle: 'No timer running', running: 'Focusing', paused: 'Paused', complete: 'Block complete' }[timerState];
   const modeLabel = activeTimer
     ? activeTimer.mode === 'pomodoro'
       ? `Pomodoro ${activeTimer.focusMinutes || 25}/5`
       : 'Stopwatch'
     : '';
-  let timerIcon = 'clock';
-  let timerSub = 'Pick a task to start focusing';
-  if (timerState === 'running') {
-    timerIcon = 'bolt';
-    timerSub = `${formatClock(activeTimer.elapsedMs)} · ${modeLabel}`;
-  } else if (timerState === 'paused') {
-    timerIcon = 'pause';
-    timerSub = `Paused at ${formatClock(activeTimer.elapsedMs)} · ${modeLabel}`;
-  } else if (timerState === 'complete') {
-    timerIcon = 'check';
-    timerSub = `Block complete at ${formatClock(activeTimer.elapsedMs)} · ready to log`;
-  }
-
-  /* ------------------------------- Today's focus ------------------------------ */
-  // Live total = finalized sessions today + the active timer's live portion today
-  // (computed by FocusWorkspace so it never jumps when polling re-syncs).
-  const todayFocusLive = Number.isFinite(Number(todayFocusLiveMs))
-    ? Math.max(0, Number(todayFocusLiveMs))
-    : Number(safeStats.todayFocusMs) || 0;
-  // "1 active · 0 sessions · 0m logged" while a timer runs with no finished
-  // sessions yet, so the KPI matches the live row in Recent Focus Sessions.
-  const completedCount = Number(safeStats.todayCompletedSessions ?? safeStats.todaySessionsCount) || 0;
-  const activeCount = Number(safeStats.todayActiveCount) || 0;
-  const loggedMs = Number(safeStats.todayLoggedMs) || 0;
-  const focusParts = [];
-  if (activeCount > 0) {
-    focusParts.push(`${activeCount} active`);
-  }
-  focusParts.push(`${completedCount} session${completedCount === 1 ? '' : 's'}`);
-  focusParts.push(`${formatDuration(loggedMs)} logged`);
-  const focusSub = focusParts.join(' · ');
-
-  /* ------------------------------ Blocked alerts ------------------------------ */
+  const blockerKeys = (activeTimer?.blockedBy || []).map((b) => b.key);
   const activeBlocked = Boolean(activeTimer?.isBlocked);
-  const blockerKeys = (activeTimer?.blockedBy || []).map((blocker) => blocker.key);
-  const alertCount = Number(safeStats.blockedAlertsToday) || 0;
-  const blockedSub = activeBlocked
-    ? `${activeTimer.issueKey} blocked by ${blockerKeys.join(', ')}`
-    : 'No blocked issue in focus';
+
+  const todayFocus = Number.isFinite(Number(todayFocusLiveMs)) ? Math.max(0, Number(todayFocusLiveMs)) : Number(safe.todayFocusMs) || 0;
+  const goalMs = Math.max(15, Number(goalMinutes) || 90) * 60000;
+  const remainingMs = Math.max(0, goalMs - todayFocus);
+  const completed = Number(safe.todayCompletedSessions ?? safe.todaySessionsCount) || 0;
+  const loggedMs = Number(safe.todayLoggedMs) || 0;
+  const loggedShare = todayFocus > 0 ? Math.min(100, Math.round((loggedMs / todayFocus) * 100)) : 0;
+  const alertCount = Number(safe.blockedAlertsToday) || 0;
 
   return (
-    <section className="ws-kpis" aria-label="Focus key metrics">
-      <article className={`kpi-card kpi-card--timer is-${timerState}`}>
-        <span className="kpi-card__icon">
-          <Icon name={timerIcon} size={20} />
-        </span>
-        <div className="kpi-card__body">
-          <div className="kpi-card__label">Active Timer</div>
-          <div className="kpi-card__value">{activeTimer ? activeTimer.issueKey : 'No timer'}</div>
-          <div className="kpi-card__sub" title={activeTimer?.issueSummary || timerSub}>
-            {timerSub}
+    <section className="td" aria-label="Focus key metrics">
+      <div className="td-top">
+        <article data-tour="now" className={`td-card td-now is-${timerState}`} aria-live="off">
+          <header className="td-card__head">
+            <span className="td-card__title">
+              <span className={`td-ico td-ico--blue`}><Icon name="timer" size={16} /></span>
+              {stateLabel}
+              <span className={`kpi-dot kpi-dot--${timerState}`} aria-hidden="true" />
+            </span>
+            <span className="td-card__aside">{modeLabel || 'Stopwatch or Pomodoro'}</span>
+          </header>
+
+          <div className="td-now__body">
+            <div className="td-now__left">
+              {activeTimer ? (
+                <>
+                  <div className="td-now__issue">
+                    <button
+                      type="button"
+                      className="kpi-now__key"
+                      onClick={() => onOpenIssue && onOpenIssue(activeTimer.issueKey)}
+                      title={`Open ${activeTimer.issueKey} in Jira`}
+                    >
+                      <IssueKey>{activeTimer.issueKey}</IssueKey>
+                    </button>
+                    <span className="td-now__summary" title={activeTimer.issueSummary || ''}>
+                      {truncate(activeTimer.issueSummary || 'Focused work', 52)}
+                    </span>
+                  </div>
+                  <div className="td-now__clock">{formatClock(activeTimer.elapsedMs)}</div>
+                  <div className="td-now__meta">
+                    {activeTimer.startedAt ? `Started at ${formatTimeOfDay(activeTimer.startedAt)}` : 'Timer running'}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="td-now__issue td-now__issue--idle">Nothing running</div>
+                  <div className="td-now__clock td-now__clock--idle">00:00</div>
+                  <div className="td-now__meta">Start an issue to begin timing</div>
+                </>
+              )}
+            </div>
+
+            <div className="td-now__right">
+              {activeTimer ? (
+                <>
+                  {activeBlocked ? (
+                    <div className="td-alert" role="status">
+                      <Icon name="alert" size={15} />
+                      <span>Blocked by {blockerKeys.join(', ')}</span>
+                    </div>
+                  ) : (
+                    <button type="button" className="td-link" onClick={onInterrupted} disabled={interruptBusy}>
+                      {interruptBusy ? <Spinner size={12} /> : <Icon name="alert" size={14} />}
+                      I was interrupted
+                    </button>
+                  )}
+                  <div className="td-now__actions">
+                    {timerState === 'running' ? (
+                      <button type="button" className="cp-btn cp-btn--secondary" onClick={onPause} disabled={Boolean(busy)}>
+                        {busy === 'pause' ? <Spinner size={13} /> : <Icon name="pause" size={13} />}
+                        Pause
+                      </button>
+                    ) : (
+                      <button type="button" className="cp-btn cp-btn--secondary" onClick={onResume} disabled={Boolean(busy)}>
+                        {busy === 'resume' ? <Spinner size={13} /> : <Icon name="play" size={12} />}
+                        Resume
+                      </button>
+                    )}
+                    <button type="button" className="cp-btn cp-btn--primary" onClick={onStop} disabled={Boolean(busy)}>
+                      {busy === 'stop' ? <Spinner size={13} /> : <Icon name="stop" size={12} />}
+                      Stop and log
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="td-suggest">
+                    <span className="td-suggest__label">Up next</span>
+                    {suggestion ? (
+                      <span className="td-suggest__issue">
+                        <IssueKey>{suggestion.key}</IssueKey>
+                        <span title={suggestion.summary}>{truncate(suggestion.summary || '', 40)}</span>
+                      </span>
+                    ) : (
+                      <span className="td-suggest__issue">No issue ready. Create a task to begin.</span>
+                    )}
+                  </div>
+                  <div className="td-now__actions">
+                    <button
+                      type="button"
+                      className="cp-btn cp-btn--primary td-now__wide"
+                      onClick={() => suggestion && onStartSuggestion && onStartSuggestion(suggestion)}
+                      disabled={!suggestion || Boolean(busy)}
+                    >
+                      {busy === 'start' ? <Spinner size={13} /> : <Icon name="play" size={12} />}
+                      {suggestion ? `Start focus on ${suggestion.key}` : 'Start focus'}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
           </div>
-        </div>
-      </article>
+        </article>
 
-      <article className="kpi-card kpi-card--focus">
-        <span className="kpi-card__icon">
-          <Icon name="target" size={20} />
-        </span>
-        <div className="kpi-card__body">
-          <div className="kpi-card__label">Today&apos;s Focus</div>
-          <div className="kpi-card__value">{formatDuration(todayFocusLive)}</div>
-          <div className="kpi-card__sub">{focusSub}</div>
-        </div>
-      </article>
+        <article data-tour="goal" className="td-card td-goal">
+          <header className="td-card__head">
+            <span className="td-card__title">
+              <span className="td-ico td-ico--blue"><Icon name="target" size={16} /></span>
+              Daily goal
+            </span>
+            <button type="button" className="td-card__aside td-card__aside--btn" onClick={onOpenSettings}>
+              Change
+            </button>
+          </header>
+          <GoalRing value={todayFocus} goalMs={goalMs} />
+          <div className="td-goal__foot">
+            {remainingMs === 0 ? 'Goal reached today' : `${formatDuration(remainingMs)} left to reach your goal`}
+          </div>
+        </article>
+      </div>
 
-      <article className={`kpi-card kpi-card--health tone-${tone}`}>
-        <span className="kpi-card__icon">
-          <Icon name="refresh" size={20} />
-        </span>
-        <div className="kpi-card__body">
-          <div className="kpi-card__label">Context Switches · 60 min</div>
-          <div className="kpi-card__value-row">
-            <span className="kpi-card__value">{switchCount}</span>
+      <div className="td-stats" data-tour="stats">
+        <article className="td-card td-stat">
+          <div className="td-card__title">
+            <span className="td-ico td-ico--amber"><Icon name="shuffle" size={16} /></span>
+            Switches, last hour
+          </div>
+          <div className="td-stat__value">
+            <strong>{switchCount}</strong>
             <FocusHealthPill health={health} compact />
           </div>
-          <div className="kpi-card__sub" title={health.message || ''}>
-            {healthSummary(health)}
-          </div>
-        </div>
-      </article>
+          <div className="td-stat__sub" title={health.message || ''}>{healthSummary(health)}</div>
+        </article>
 
-      <article className={`kpi-card kpi-card--blocked ${activeBlocked ? 'is-alert' : ''}`}>
-        <span className="kpi-card__icon">
-          <Icon name={activeBlocked ? 'alert' : 'shield'} size={20} />
-        </span>
-        <div className="kpi-card__body">
-          <div className="kpi-card__label">Blocked-Time Alerts · Today</div>
-          <div className="kpi-card__value">{alertCount}</div>
-          <div className="kpi-card__sub" title={blockedSub}>
-            {blockedSub}
+        <article className="td-card td-stat">
+          <div className="td-card__title">
+            <span className="td-ico td-ico--red"><Icon name="shieldban" size={16} /></span>
+            Blocked starts today
           </div>
-        </div>
-      </article>
+          <div className="td-stat__value">
+            <strong>{alertCount}</strong>
+            <span className="td-stat__unit">{alertCount === 1 ? 'time' : 'times'}</span>
+          </div>
+          <div className={`td-stat__sub ${activeBlocked ? 'is-alert' : ''}`}>
+            {activeBlocked ? `${activeTimer.issueKey} is blocked by ${blockerKeys.join(', ')}` : 'Times you started a blocked issue'}
+          </div>
+        </article>
+
+        <article className="td-card td-stat">
+          <div className="td-card__title">
+            <span className="td-ico td-ico--green"><Icon name="logcheck" size={16} /></span>
+            Logged to Jira today
+          </div>
+          <div className="td-stat__value">
+            <strong>{formatDuration(loggedMs)}</strong>
+            <span className="td-stat__unit">of {formatDuration(todayFocus)}</span>
+          </div>
+          <div className="td-stat__sub">
+            {completed} {completed === 1 ? 'session' : 'sessions'} · {loggedShare}% logged
+          </div>
+        </article>
+      </div>
     </section>
   );
 }
