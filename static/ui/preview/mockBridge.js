@@ -288,6 +288,24 @@ function recordSwitch(fromKey, toKey) {
 }
 
 const resolvers = {
+  async getFocusTrend() {
+    const base = [[0, 0, 0], [118, 4, 2], [96, 6, 3], [140, 5, 2], [75, 8, 5], [0, 0, 0], [0, 0, 0], [132, 3, 1], [150, 4, 1], [105, 3, 2], [160, 2, 1], [124, 3, 1], [0, 0, 0], [0, 0, 0]];
+    const days = base.map(([min, sw, intr], i) => {
+      const d = new Date(now0 - (13 - i) * 86400000);
+      const focusMs = min * 60000;
+      return { day: d.toISOString().slice(0, 10), focusMs, sessions: min ? 3 : 0, switches: sw, interruptions: intr, switchesPerFocusHour: focusMs ? Math.round((sw / (focusMs / 3600000)) * 10) / 10 : null, demo: false };
+    });
+    const sum = (a) => a.reduce((t, d) => ({ focusMs: t.focusMs + d.focusMs, sessions: t.sessions + d.sessions, switches: t.switches + d.switches, interruptions: t.interruptions + d.interruptions }), { focusMs: 0, sessions: 0, switches: 0, interruptions: 0 });
+    const fin = (t) => ({ ...t, switchesPerFocusHour: Math.round((t.switches / (t.focusMs / 3600000)) * 10) / 10 });
+    const lastWeek = fin(sum(days.slice(0, 7)));
+    const thisWeek = fin(sum(days.slice(7)));
+    return {
+      timeZone: 'UTC', days, thisWeek, lastWeek,
+      comparison: { switchesPerFocusHourChange: Math.round((thisWeek.switchesPerFocusHour - lastWeek.switchesPerFocusHour) * 10) / 10, direction: 'better', focusMsChange: thisWeek.focusMs - lastWeek.focusMs },
+      reasons: [{ reason: 'interruption', label: 'Interrupted', count: 5 }, { reason: 'blocked', label: 'Blocked', count: 4 }, { reason: 'priority', label: 'Priority changed', count: 3 }, { reason: 'finished', label: 'Finished the task', count: 2 }],
+      reasonsUnspecified: 0, reasonsTagged: 14, hasData: true, hasDemo: false, hasReal: true,
+    };
+  },
   async getProgress() {
     const days = [];
     const pattern = 'mmrrmmxmmmmmmt';
